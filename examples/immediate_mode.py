@@ -1,3 +1,13 @@
+"""Bare immediate-mode PPO loop (LunarLander) — the manual-loop reference.
+
+The rollout is built by hand: processing_state -> get_action -> env.step ->
+buffer.insert, then gae_compute + ppo_func once per update. See
+examples/hopper_mujoco_immediate.py for the CLI-driven, normalized variant.
+
+Usage:
+  CUDA_VISIBLE_DEVICES="" uv run python examples/immediate_mode.py
+"""
+
 import numpy as np
 import torch
 from tqdm import tqdm
@@ -31,6 +41,8 @@ buffer = Buffer(capacity = cfg.rollout_steps,
                           "entropy": (), "value": (), "return": (), "log_prob": (),
                           "advantage": (), "final_value": ()},
                 device = cfg.device)
+# "final_value" is the per-step bootstrap slot gae_compute reads back;
+# everything else in the schema is written by the rollout loop below.
 optimizer = optim.Adam(agent.parameters(), lr=algo_cfg.lr, eps=1e-5)
 scheduler = LambdaLR(optimizer, lambda step_: 1.0 - (step_ / cfg.num_update))
 log = create_logger(cfg, algo_cfg, use_tb=True)
@@ -56,6 +68,9 @@ for step in tqdm(range(cfg.num_update)):
         is_term = outputs_final["terminated"] > 0
         is_trunc = outputs_final["truncated"] > 0
         done = is_term | is_trunc
+        # Bootstrap slot: zero by default. Only a time-limit truncation fills
+        # it, with the value of the pre-reset observation from get_last_obs
+        # (None on gymnasium >= 1.0, which silently leaves this inactive).
         final_value = torch.zeros(cfg.num_envs, device = cfg.device)
         if is_trunc.any():
             last_obs = get_last_obs(info, cfg.num_envs, obs_shape.shape, cfg.device)
@@ -64,6 +79,8 @@ for step in tqdm(range(cfg.num_update)):
                     last_obs_processed = processing_state(last_obs, device = cfg.device)
                     last_value = agent.get_action(last_obs_processed)["value"]
                 final_value = torch.where(is_trunc, last_value, final_value)
+        # Last step of the rollout: envs still running bootstrap from
+        # next_state so the trace continues; done envs keep the slot above.
         if i == cfg.rollout_steps - 1:
             with torch.inference_mode():
                 state_processed = processing_state(next_state, device=cfg.device)
@@ -78,11 +95,9 @@ for step in tqdm(range(cfg.num_update)):
             reward_tensor[done] = 0.0
         state = next_state
 
-    with torch.inference_mode():
-        state_processed = processing_state(state)
-        last_output = agent.get_action(state_processed)
-
     data = buffer.get_all()
+    # True terminated only — never OR in truncated, or time-limit cuts get
+    # treated as terminal and bias the value targets.
     gae_compute(data["reward"], data["value"], data["final_value"], data["terminated"], data["truncated"], buffer, algo_cfg)
     losses = ppo_func(agent, optimizer, buffer, algo_cfg, scheduler)
     if len(episodic_reward) > 0:

@@ -206,9 +206,11 @@ class Hopper2D(MujocoEnv):
         return forward + healthy - ctrl
 
     def _is_truncated(self) -> bool:
+        """Time-limit cut (NOT a natural end): the caller must still bootstrap."""
         return self._steps >= self.max_steps
 
     def _is_terminated(self) -> bool:
+        """Natural episode end (fell / left the healthy range): no bootstrap."""
         return not self._is_healthy()
 
     def render(self):
@@ -236,7 +238,13 @@ def evaluate_hopper_gif(
     frame_duration: float = 40,
     frame_stride: int = 3,
 ) -> dict[str, float | bool | int]:
-    """Multi-seed deterministic eval; keep best by (truncated, dx). Record healthy frames only."""
+    """Multi-seed deterministic eval; keep the best of (survived, dx, steps).
+
+    score = (finished the horizon without falling, forward distance, steps):
+    survival first, then distance, then step count. Recorded frames are the
+    opening frame plus every frame_stride-th step while still healthy; the
+    terminating step is only recorded while the hopper is still healthy.
+    """
     agent.eval()
     best: dict[str, object] | None = None
 
@@ -320,7 +328,27 @@ def run_immediate(
     hidden_layer: int = 256,
     resume_path: str | None = None,
 ) -> ActorCriticAgent:
-    """Immediate-mode PPO loop on Hopper2D. Returns the trained agent."""
+    """Immediate-mode PPO loop on Hopper2D. Returns the trained agent.
+
+    Keyword-only args:
+        device: "cpu" or "cuda"; cuda raises when torch.cuda.is_available()
+            is False.
+        timestamp: env-step budget; TrainConfig.__post_init__ converts it to
+            cfg.num_update ONCE as timestamp // (rollout_steps * num_envs).
+        num_envs: parallel Hopper2D instances (rollout is rollout_steps x num_envs).
+        rollout_steps: steps per update; also the Buffer capacity.
+        seed: base seed, split into per-env seeds by set_seed.
+        use_wandb / use_tb: logger sinks forwarded to create_logger.
+        save_gif: run evaluate_hopper_gif on the trained agent afterwards.
+        gif_path: GIF prefix; "{gif_path}_0.gif"/"_1.gif" are written.
+        hidden_layer: actor-critic MLP width.
+        resume_path: checkpoint restoring agent + normalizer; when set the LR
+            schedule restarts at 15% and the log_std init is skipped.
+
+    Returns:
+        The trained agent; save_checkpoints already wrote agent + normalizer
+        to cfg.model_path.
+    """
     if device == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("cuda requested but torch.cuda.is_available() is False")
 
@@ -403,6 +431,8 @@ def run_immediate(
             is_term = outputs_final["terminated"] > 0
             is_trunc = outputs_final["truncated"] > 0
             done = is_term | is_trunc
+            # Bootstrap slot for this step: stays 0 unless the env hit the time
+            # limit, where get_last_obs supplies the pre-reset observation.
             final_value = torch.zeros(cfg.num_envs, device = cfg.device)
             if is_trunc.any():
                 last_obs = get_last_obs(info, cfg.num_envs, obs_shape.shape, cfg.device)
@@ -411,10 +441,15 @@ def run_immediate(
                         last_obs_processed = processing_state(last_obs, normalizer, update=True, device=cfg.device)
                         last_value = agent.get_action(last_obs_processed)["value"]
                     final_value = torch.where(is_trunc, last_value, final_value)
+            # Rollout's last step: still-running envs bootstrap from next_state
+            # so the GAE trace continues; done envs keep the slot filled above
+            # (0 when terminated, the pre-reset value when truncated).
             if i == cfg.rollout_steps - 1:
                 with torch.inference_mode():
-                    state_processed = processing_state(next_state, normalizer, update=True, device=cfg.device)
-                    val = agent.get_action(state_processed)["value"]
+                    # Separate name on purpose: buffer.insert below must store the
+                    # state the action was taken from, not this bootstrap state.
+                    bootstrap_state = processing_state(next_state, normalizer, update=True, device=cfg.device)
+                    val = agent.get_action(bootstrap_state)["value"]
                 final_value = torch.where(done, final_value, val)
             outputs_final["final_value"] = final_value
             buffer.insert(state=state_processed, **outputs_final)
@@ -425,19 +460,14 @@ def run_immediate(
                 reward_tensor[done] = 0.0
             state = next_state_t
 
-        with torch.inference_mode():
-            last_output = agent.get_action(
-                processing_state(state, normalizer, update=False, device=cfg.device)
-            )
-
         data = buffer.get_all()
-        T = data["reward"].shape[0]
-        final_value = torch.zeros(T, cfg.num_envs, device=cfg.device)
-        final_value[-1] = last_output["value"].view(-1)
+        # Per-step bootstrap from the buffer: mid-rollout truncations carry the
+        # pre-reset value, and row -1 carries the last-step bootstrap. Passing a
+        # freshly built zeros tensor here would drop both.
         gae_compute(
             data["reward"],
             data["value"],
-            final_value,
+            data["final_value"],
             data["terminated"],
             data["truncated"],
             buffer,

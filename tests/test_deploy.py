@@ -1,5 +1,7 @@
 """Tests for zerorl.deploy (ONNX deployment primitives)."""
 
+from pathlib import Path
+
 import pytest
 import torch
 from torch import nn
@@ -7,7 +9,7 @@ from torch import nn
 from zerorl.helpers.factory import ActorCriticAgent
 from zerorl.functions import deterministic_action, processing_state
 from zerorl.processing import NormMeanStd
-from zerorl.deploy import DeploymentPolicy
+from zerorl.deploy import DeploymentPolicy, export_to_onnx
 
 
 @pytest.fixture
@@ -58,3 +60,45 @@ def test_deployment_policy_rejects_agent_without_build_distribution(device):
 
     with pytest.raises((TypeError, AssertionError, ValueError)):
         DeploymentPolicy(Bad(), normalizer=None)
+
+
+def test_export_to_onnx_writes_file(tmp_path: Path, device):
+    pytest.importorskip("onnx")
+    agent = ActorCriticAgent(input_dim=4, output_dim=2, is_discrete=True).to(device)
+    agent.eval()
+    example = torch.zeros(1, 4, device=device)
+    out = tmp_path / "agent.onnx"
+    path = export_to_onnx(agent, out, example_obs=example, normalizer=None)
+    assert path.exists()
+    assert path.suffix == ".onnx"
+
+
+def test_export_to_onnx_ort_matches_pytorch(tmp_path: Path, device):
+    pytest.importorskip("onnx")
+    ort = pytest.importorskip("onnxruntime")
+    agent = ActorCriticAgent(input_dim=4, output_dim=2, is_discrete=True).to(device)
+    agent.eval()
+    example = torch.randn(2, 4, device=device)
+    out = tmp_path / "policy.onnx"
+    export_to_onnx(agent, out, example_obs=example, normalizer=None)
+    with torch.no_grad():
+        expected = DeploymentPolicy(agent, None, example_obs=example)(example).cpu().numpy()
+    sess = ort.InferenceSession(str(out), providers=["CPUExecutionProvider"])
+    got = sess.run(None, {"obs": example.cpu().numpy()})[0]
+    assert (got == expected).all()
+
+
+def test_export_to_onnx_missing_onnx_hints_extra(monkeypatch, tmp_path: Path, device):
+    import zerorl.deploy as deploy_mod
+
+    def boom():
+        raise ImportError(
+            "ONNX export requires the optional deploy extra. "
+            'Install with: uv pip install -e ".[deploy]"'
+        )
+
+    agent = ActorCriticAgent(input_dim=4, output_dim=2, is_discrete=True).to(device)
+    example = torch.zeros(1, 4, device=device)
+    monkeypatch.setattr(deploy_mod, "_import_onnx", boom)
+    with pytest.raises(ImportError, match=r"\[deploy\]"):
+        export_to_onnx(agent, tmp_path / "x.onnx", example_obs=example)

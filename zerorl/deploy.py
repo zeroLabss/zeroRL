@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -88,3 +89,71 @@ class DeploymentPolicy(nn.Module):
         if self._mean_is_logits:
             return logits
         return self.agent.build_distribution(logits).mean  # type: ignore[operator]
+
+
+def _import_onnx() -> None:
+    try:
+        import onnx  # noqa: F401
+    except ImportError as exc:
+        raise ImportError(
+            "ONNX export requires the optional deploy extra. "
+            'Install with: uv pip install -e ".[deploy]"'
+        ) from exc
+
+
+def export_to_onnx(
+    agent: nn.Module,
+    path: str | Path,
+    *,
+    example_obs: Tensor,
+    normalizer: NormMeanStd | None = None,
+    opset: int = 17,
+) -> Path:
+    """Export a deterministic deployment policy to ONNX.
+
+    Args:
+        agent: Agent with ``forward`` and ``build_distribution``.
+        path: Destination ``.onnx`` file path.
+        example_obs: Batched float32 observation used for tracing.
+        normalizer: Optional running obs normalizer; stats are frozen into the graph.
+        opset: ONNX opset version.
+
+    Returns:
+        Path to the written ONNX file.
+    """
+    _import_onnx()
+    _require_export_contract(agent)
+
+    path = Path(path)
+    if path.parent.as_posix() not in ("", "."):
+        path.parent.mkdir(parents=True, exist_ok=True)
+
+    agent = agent.cpu().eval()
+    example_obs = example_obs.detach().to(device="cpu", dtype=torch.float32)
+    if example_obs.dim() == 1:
+        example_obs = example_obs.unsqueeze(0)
+
+    if normalizer is not None:
+        # Freeze CPU copies so buffers match example device
+        mean = normalizer.mean.detach().cpu().clone()
+        var = normalizer.var.detach().cpu().clone()
+        frozen = NormMeanStd(tuple(mean.shape), device=torch.device("cpu"))
+        frozen.mean = mean
+        frozen.var = var
+        frozen.count = normalizer.count
+        normalizer = frozen
+
+    policy = DeploymentPolicy(agent, normalizer, example_obs=example_obs)
+    policy.eval()
+
+    # dynamo=False: more reliable for small MLP policies on current torch builds
+    torch.onnx.export(
+        policy,
+        (example_obs,),
+        str(path),
+        input_names=["obs"],
+        output_names=["action"],
+        opset_version=opset,
+        dynamo=False,
+    )
+    return path

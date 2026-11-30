@@ -95,6 +95,23 @@ def test_deployment_policy_exotic_mean_matches_dist_mean(device):
     assert torch.allclose(got, expected, atol=1e-6)
 
 
+def test_deployment_policy_does_not_infer_mean_is_logits_from_zero_example(device):
+    """Regression: allclose(mean, logits) on zeros falsely implies identity mean."""
+    agent = _ScaledMeanAgent().to(device)
+    agent.eval()
+    zeros = torch.zeros(2, 3, device=device)
+    ones = torch.ones(2, 3, device=device)
+    policy = DeploymentPolicy(agent, normalizer=None, example_obs=zeros)
+    assert policy._mean_is_logits is False
+    with torch.no_grad():
+        logits = agent(ones)
+        got = policy(ones)
+        expected = agent.build_distribution(logits).mean
+    assert torch.allclose(got, expected, atol=1e-6)
+    # Scaled mean is 2 * logits — must not collapse to identity logits
+    assert not torch.allclose(got, logits)
+
+
 def test_deployment_policy_deterministic_mean_hook(device):
     agent = _TanhMeanAgent().to(device)
     agent.eval()

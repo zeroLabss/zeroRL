@@ -66,7 +66,7 @@ export_to_onnx(agent, ".checkpoints/my_agent.onnx", example_obs=obs, normalizer=
 trainer.train(save_model=True, export_onnx=True)  # writes model_path with .onnx suffix
 ```
 
-Requires `zerorl[deploy]`. The graph inputs `obs` and outputs `action`. Batch size is dynamic by default (`dynamic_batch=True`). For exotic continuous policies where `dist.mean ≠ logits`, either implement `deterministic_mean(logits)` (preferred, tensor-only) or rely on the automatic legacy-exporter fallback.
+Requires `zerorl[deploy]` (also pins `torch>=2.5` for the dynamo ONNX exporter). The graph inputs `obs` and outputs `action`. Batch size is dynamic by default (`dynamic_batch=True`). Continuous factory agents set `onnx_mean_is_logits=True`. For exotic continuous policies, implement `deterministic_mean(logits)` (preferred) or rely on the legacy-exporter fallback via `Distribution.mean`.
 
 ## Choose Your Level of Control
 

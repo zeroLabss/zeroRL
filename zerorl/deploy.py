@@ -34,7 +34,8 @@ class DeploymentPolicy(nn.Module):
     Discrete vs continuous is frozen when ``example_obs`` is passed at init
     (required before ONNX export). Continuous mean uses, in order:
     ``agent.deterministic_mean(logits)`` if present (tensor-only, ONNX-friendly),
-    else ``logits`` when they match ``dist.mean`` (factory Normal),
+    else ``logits`` when ``agent.onnx_mean_is_logits`` is true (explicit contract;
+    factory continuous Normal uses this),
     else ``dist.mean`` (may require the legacy ONNX exporter).
 
     Does not permanently change the wrapped agent's ``training`` flag.
@@ -59,7 +60,9 @@ class DeploymentPolicy(nn.Module):
             self.register_buffer("norm_var", torch.ones(1))
 
         self._is_categorical = False
-        self._mean_is_logits = False
+        # Explicit contract only — never infer from a single example_obs
+        # (zeros can make scaled means look identical to logits).
+        self._mean_is_logits = bool(getattr(agent, "onnx_mean_is_logits", False))
         self._use_deterministic_mean = hasattr(agent, "deterministic_mean")
         self._branch_resolved = False
         if example_obs is not None:
@@ -70,8 +73,6 @@ class DeploymentPolicy(nn.Module):
     def _resolve_branch(self, logits: Tensor) -> None:
         dist = self.agent.build_distribution(logits)  # type: ignore[operator]
         self._is_categorical = isinstance(dist, Categorical)
-        if not self._is_categorical and not self._use_deterministic_mean:
-            self._mean_is_logits = bool(torch.allclose(dist.mean, logits))
         self._branch_resolved = True
 
     def _ensure_branch(self, logits: Tensor) -> None:

@@ -392,6 +392,10 @@ class TestBaseTrainSaveModel:
         env.close()
 
     @pytest.mark.gpu
+    @pytest.mark.filterwarnings(
+        "ignore:.*legacy TorchScript-based ONNX export.*:DeprecationWarning",
+        "ignore:The feature will be removed.*:DeprecationWarning:torch.onnx._internal.torchscript_exporter.utils",
+    )
     def test_export_onnx_creates_file(self, tmp_path: Path, device: torch.device) -> None:
         pytest.importorskip("onnx")
         obs_dim, act_dim = 4, 2

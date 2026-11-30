@@ -10,9 +10,13 @@ from typing import Any, Iterator
 import torch
 from torch import Tensor, nn
 from torch.distributions import Categorical
-from torch.export import Dim
 
 from zerorl.processing import NormMeanStd
+
+try:
+    from torch.export import Dim as _ExportDim
+except ImportError:  # pragma: no cover - older torch without export.Dim
+    _ExportDim = None
 
 
 def _require_export_contract(agent: Any) -> None:
@@ -194,6 +198,11 @@ def export_to_onnx(
     policy = DeploymentPolicy(export_agent, normalizer, example_obs=example_obs)
     policy.eval()
 
+    # torch.export specializes size-1 dims; trace with batch>1 when dynamic.
+    trace_obs = example_obs
+    if dynamic_batch and trace_obs.shape[0] == 1:
+        trace_obs = trace_obs.expand(2, *trace_obs.shape[1:]).contiguous()
+
     export_kwargs: dict[str, Any] = {
         "input_names": ["obs"],
         "output_names": ["action"],
@@ -203,13 +212,17 @@ def export_to_onnx(
     export_kwargs["dynamo"] = use_dynamo
     if dynamic_batch:
         if use_dynamo:
-            # torch.export.Dim is required on PyTorch 2.5; string specs are not.
-            export_kwargs["dynamic_shapes"] = {"obs": {0: Dim("batch")}}
+            if _ExportDim is None:
+                raise ImportError(
+                    "Dynamic ONNX export requires torch.export.Dim "
+                    "(PyTorch >= 2.5 via zerorl[deploy])."
+                )
+            export_kwargs["dynamic_shapes"] = {"obs": {0: _ExportDim("batch")}}
         else:
             export_kwargs["dynamic_axes"] = {
                 "obs": {0: "batch"},
                 "action": {0: "batch"},
             }
 
-    torch.onnx.export(policy, (example_obs,), str(path), **export_kwargs)
+    torch.onnx.export(policy, (trace_obs,), str(path), **export_kwargs)
     return path

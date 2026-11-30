@@ -53,7 +53,7 @@ pull_request_rules:
       queue:
         name: default
 
- - name: Update PR branch when behind main
+  - name: Update PR branch when behind main
     conditions:
       - base = main
       - update-bot = ready

@@ -1,4 +1,4 @@
-"""Hyperparameter sweep helpers for wandb and optuna."""
+"""Hyperparameter sweep helpers for wandb and optuna. """
 
 from typing import Callable
 

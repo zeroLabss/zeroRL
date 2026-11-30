@@ -64,6 +64,7 @@ markers = [
 ]
 filterwarnings = [
     "ignore: `torch.jit.script_method` is deprecated:DeprecationWarning",
+    "ignore:.*legacy TorchScript-based ONNX export.*:DeprecationWarning",
 ]
 
 [build-system]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 from pathlib import Path
 from typing import Any
 
@@ -128,7 +129,8 @@ def export_to_onnx(
     if path.parent.as_posix() not in ("", "."):
         path.parent.mkdir(parents=True, exist_ok=True)
 
-    agent = agent.cpu().eval()
+    # Deepcopy so caller agent stays on its original device / train mode
+    export_agent = copy.deepcopy(agent).cpu().eval()
     example_obs = example_obs.detach().to(device="cpu", dtype=torch.float32)
     if example_obs.dim() == 1:
         example_obs = example_obs.unsqueeze(0)
@@ -143,7 +145,7 @@ def export_to_onnx(
         frozen.count = normalizer.count
         normalizer = frozen
 
-    policy = DeploymentPolicy(agent, normalizer, example_obs=example_obs)
+    policy = DeploymentPolicy(export_agent, normalizer, example_obs=example_obs)
     policy.eval()
 
     # dynamo=False: more reliable for small MLP policies on current torch builds

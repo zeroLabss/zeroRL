@@ -1,5 +1,6 @@
 """Tests for zerorl.deploy (ONNX deployment primitives)."""
 
+import builtins
 from pathlib import Path
 
 import pytest
@@ -9,7 +10,13 @@ from torch import nn
 from zerorl.helpers.factory import ActorCriticAgent
 from zerorl.functions import deterministic_action, processing_state
 from zerorl.processing import NormMeanStd
-from zerorl.deploy import DeploymentPolicy, export_to_onnx
+from zerorl.deploy import DeploymentPolicy, _import_onnx, export_to_onnx
+
+# dynamo=False is plan-mandated; silence legacy TorchScript ONNX deprecations
+_ONNX_EXPORT_FILTERS = (
+    "ignore:.*legacy TorchScript-based ONNX export.*:DeprecationWarning",
+    "ignore:The feature will be removed.*:DeprecationWarning:torch.onnx._internal.torchscript_exporter.utils",
+)
 
 
 @pytest.fixture
@@ -62,6 +69,7 @@ def test_deployment_policy_rejects_agent_without_build_distribution(device):
         DeploymentPolicy(Bad(), normalizer=None)
 
 
+@pytest.mark.filterwarnings(*_ONNX_EXPORT_FILTERS)
 def test_export_to_onnx_writes_file(tmp_path: Path, device):
     pytest.importorskip("onnx")
     agent = ActorCriticAgent(input_dim=4, output_dim=2, is_discrete=True).to(device)
@@ -73,6 +81,7 @@ def test_export_to_onnx_writes_file(tmp_path: Path, device):
     assert path.suffix == ".onnx"
 
 
+@pytest.mark.filterwarnings(*_ONNX_EXPORT_FILTERS)
 def test_export_to_onnx_ort_matches_pytorch(tmp_path: Path, device):
     pytest.importorskip("onnx")
     ort = pytest.importorskip("onnxruntime")
@@ -88,17 +97,15 @@ def test_export_to_onnx_ort_matches_pytorch(tmp_path: Path, device):
     assert (got == expected).all()
 
 
-def test_export_to_onnx_missing_onnx_hints_extra(monkeypatch, tmp_path: Path, device):
-    import zerorl.deploy as deploy_mod
+def test_export_to_onnx_missing_onnx_hints_extra(monkeypatch):
+    """Exercise real ``_import_onnx`` path when ``import onnx`` fails."""
+    real_import = builtins.__import__
 
-    def boom():
-        raise ImportError(
-            "ONNX export requires the optional deploy extra. "
-            'Install with: uv pip install -e ".[deploy]"'
-        )
+    def blocked_import(name, *args, **kwargs):
+        if name == "onnx" or (isinstance(name, str) and name.startswith("onnx.")):
+            raise ImportError("No module named 'onnx'")
+        return real_import(name, *args, **kwargs)
 
-    agent = ActorCriticAgent(input_dim=4, output_dim=2, is_discrete=True).to(device)
-    example = torch.zeros(1, 4, device=device)
-    monkeypatch.setattr(deploy_mod, "_import_onnx", boom)
+    monkeypatch.setattr(builtins, "__import__", blocked_import)
     with pytest.raises(ImportError, match=r"\[deploy\]"):
-        export_to_onnx(agent, tmp_path / "x.onnx", example_obs=example)
+        _import_onnx()

@@ -49,4 +49,4 @@ pull_request_rules:
       - base = main
       - "#commits-behind > 0"
     actions:
-      update: {}
+      update:

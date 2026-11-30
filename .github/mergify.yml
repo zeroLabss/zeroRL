@@ -2,7 +2,7 @@ pull_request_rules:
   - name: Label feature PRs
     conditions:
       - base = main
-      - head ~= ^feat/
+      - "head ~= ^feat/"
     actions:
       label:
         toggle:
@@ -11,7 +11,7 @@ pull_request_rules:
   - name: Label bug fixes
     conditions:
       - base = main
-      - head ~= ^fix/
+      - "head ~= ^fix/"
     actions:
       label:
         toggle:
@@ -20,7 +20,7 @@ pull_request_rules:
   - name: Label refactoring
     conditions:
       - base = main
-      - head ~= ^refactor/
+      - "head ~= ^refactor/"
     actions:
       label:
         toggle:
@@ -29,7 +29,7 @@ pull_request_rules:
   - name: Label documentation
     conditions:
       - base = main
-      - head ~= ^docs/
+      - "head ~= ^docs/"
     actions:
       label:
         toggle:
@@ -44,19 +44,9 @@ pull_request_rules:
         toggle:
           - conflict
 
-  - name: Queue approved PRs
+  - name: Update PR branch when behind main
     conditions:
       - base = main
-      - -draft
-      - "#approved-reviews-by >= 1"
-    actions:
-      queue:
-        name: default
-
- - name: Update PR branch when behind main
-    conditions:
-      - base = main
-      - update-bot = ready
+      - "#commits-behind > 0"
     actions:
       update:
-        method: merge

@@ -10,6 +10,7 @@ from typing import Any, Iterator
 import torch
 from torch import Tensor, nn
 from torch.distributions import Categorical
+from torch.export import Dim
 
 from zerorl.processing import NormMeanStd
 
@@ -202,7 +203,8 @@ def export_to_onnx(
     export_kwargs["dynamo"] = use_dynamo
     if dynamic_batch:
         if use_dynamo:
-            export_kwargs["dynamic_shapes"] = {"obs": {0: "batch"}}
+            # torch.export.Dim is required on PyTorch 2.5; string specs are not.
+            export_kwargs["dynamic_shapes"] = {"obs": {0: Dim("batch")}}
         else:
             export_kwargs["dynamic_axes"] = {
                 "obs": {0: "batch"},

@@ -31,6 +31,13 @@ class _ScaledMeanAgent(nn.Module):
     def __init__(self, obs_dim: int = 3, act_dim: int = 2):
         super().__init__()
         self.net = nn.Linear(obs_dim, act_dim)
+        # Deterministic nonzero weights + zero bias: zeros → zero logits
+        # (equality boundary for the zero-example regression).
+        with torch.no_grad():
+            self.net.weight.zero_()
+            for i in range(min(act_dim, obs_dim)):
+                self.net.weight[i, i] = 1.0
+            self.net.bias.zero_()
 
     def forward(self, state: torch.Tensor) -> torch.Tensor:
         return self.net(state)
@@ -101,6 +108,12 @@ def test_deployment_policy_does_not_infer_mean_is_logits_from_zero_example(devic
     agent.eval()
     zeros = torch.zeros(2, 3, device=device)
     ones = torch.ones(2, 3, device=device)
+    with torch.no_grad():
+        zero_logits = agent(zeros)
+        zero_mean = agent.build_distribution(zero_logits).mean
+    # Equality boundary: zeros → logits 0 → mean 0 (2*0), so allclose would
+    # look like an identity mean if we still inferred from one example.
+    assert torch.equal(zero_logits, zero_mean)
     policy = DeploymentPolicy(agent, normalizer=None, example_obs=zeros)
     assert policy._mean_is_logits is False
     with torch.no_grad():

@@ -68,7 +68,7 @@ Find and validate public datasets of **manipulation tasks** for the SO-101 robot
 | Dataset | Licence | Notes |
 |---------|---------|-------|
 | [armnet/armnetbench_v01_lerobot_so101](https://huggingface.co/datasets/armnet/armnetbench_v01_lerobot_so101) | Apache-2.0 | 8 single-arm tasks; teleop refs + policy eval trajectories; LeRobot v3.0 |
-| [armnet/armnetbench_v01_lerobot_bimanual_so101](https://huggingface.co/datasets/armnet/armnetbench_v01_lerobot_bimanual_so101) | Apache-2.0 | Optional bimanual variant |
+| [armnet/armnetbench_v01_lerobot_bimanual_so101](https://huggingface.co/datasets/armnet/armnetbench_v01_lerobot_bimanual_so101) | Apache-2.0 | Optional bimanual variant (**action/state dim 12**, not 6) |
 
 Do **not** train BC on ArmnetBench eval trajectories if those splits are used for reported metrics.
 
@@ -76,7 +76,7 @@ Do **not** train BC on ArmnetBench eval trajectories if those splits are used fo
 
 - **Camera key names differ** across datasets (`up`/`side` vs `front`/`wrist` vs `left_wrist`/`top`) — any future loader must map keys, not hardcode one layout
 - **LeRobot v2.1 vs v3.0** path layouts differ (`episode_*.parquet` vs `file-*.parquet`)
-- **`robot_type` strings vary** (`so101_follower`, `so100_follower`, `so_follower`) — treat as labels; check action dim = 6 and joint name lists
+- **`robot_type` strings vary** (`so101_follower`, `so100_follower`, `so_follower`) — treat as labels; check action/state dim (**6** single-arm, **12** bimanual ArmnetBench) and joint name lists
 - Joint units: typically degrees + gripper 0–100 in LeRobot SO docs; confirm per dataset README when mixing real/sim
 
 ## Smoke-check results (2026-11-30)

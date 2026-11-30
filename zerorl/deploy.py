@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import copy
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 import torch
 from torch import Tensor, nn
@@ -30,9 +31,13 @@ def _logits_from_forward(out: Any) -> Tensor:
 class DeploymentPolicy(nn.Module):
     """Exportable obs → deterministic action module.
 
-    Discrete vs continuous is frozen at init (ONNX-safe). Continuous mean
-    uses logits when they match ``dist.mean`` (factory Normal); otherwise
-    falls back to ``dist.mean``.
+    Discrete vs continuous is frozen when ``example_obs`` is passed at init
+    (required before ONNX export). Continuous mean uses, in order:
+    ``agent.deterministic_mean(logits)`` if present (tensor-only, ONNX-friendly),
+    else ``logits`` when they match ``dist.mean`` (factory Normal),
+    else ``dist.mean`` (may require the legacy ONNX exporter).
+
+    Does not permanently change the wrapped agent's ``training`` flag.
     """
 
     def __init__(
@@ -45,7 +50,6 @@ class DeploymentPolicy(nn.Module):
         super().__init__()
         _require_export_contract(agent)
         self.agent = agent
-        self.agent.eval()
         self._use_normalizer = normalizer is not None
         if normalizer is not None:
             self.register_buffer("norm_mean", normalizer.mean.detach().clone())
@@ -56,45 +60,77 @@ class DeploymentPolicy(nn.Module):
 
         self._is_categorical = False
         self._mean_is_logits = False
+        self._use_deterministic_mean = hasattr(agent, "deterministic_mean")
         self._branch_resolved = False
         if example_obs is not None:
             with torch.no_grad():
-                logits = _logits_from_forward(self.agent.forward(self._normalize(example_obs)))
-                dist = self.agent.build_distribution(logits)  # type: ignore[operator]
-                self._is_categorical = isinstance(dist, Categorical)
-                if not self._is_categorical:
-                    self._mean_is_logits = bool(torch.allclose(dist.mean, logits))
-                self._branch_resolved = True
+                logits = _logits_from_forward(self._agent_forward(self._normalize(example_obs)))
+                self._resolve_branch(logits)
+
+    def _resolve_branch(self, logits: Tensor) -> None:
+        dist = self.agent.build_distribution(logits)  # type: ignore[operator]
+        self._is_categorical = isinstance(dist, Categorical)
+        if not self._is_categorical and not self._use_deterministic_mean:
+            self._mean_is_logits = bool(torch.allclose(dist.mean, logits))
+        self._branch_resolved = True
 
     def _ensure_branch(self, logits: Tensor) -> None:
         """Lazy probe when ``example_obs`` was not provided at init."""
         if self._branch_resolved:
             return
-        dist = self.agent.build_distribution(logits)  # type: ignore[operator]
-        self._is_categorical = isinstance(dist, Categorical)
-        if not self._is_categorical:
-            self._mean_is_logits = bool(torch.allclose(dist.mean, logits))
-        self._branch_resolved = True
+        self._resolve_branch(logits)
 
     def _normalize(self, obs: Tensor) -> Tensor:
         if not self._use_normalizer:
             return obs
         return (obs - self.norm_mean) / torch.sqrt(self.norm_var + 1e-8)
 
+    @contextmanager
+    def _agent_eval(self) -> Iterator[None]:
+        """Temporarily put the agent in eval without leaving it there."""
+        if not self.agent.training:
+            yield
+            return
+        self.agent.eval()
+        try:
+            yield
+        finally:
+            self.agent.train(True)
+
+    def _agent_forward(self, obs: Tensor) -> Any:
+        with self._agent_eval():
+            return self.agent.forward(obs)  # type: ignore[operator]
+
+    def _continuous_mean(self, logits: Tensor) -> Tensor:
+        if self._use_deterministic_mean:
+            return self.agent.deterministic_mean(logits)  # type: ignore[operator]
+        if self._mean_is_logits:
+            return logits
+        with self._agent_eval():
+            return self.agent.build_distribution(logits).mean  # type: ignore[operator]
+
+    def needs_legacy_onnx_exporter(self) -> bool:
+        """True when the continuous path goes through ``Distribution.mean``."""
+        return (
+            self._branch_resolved
+            and not self._is_categorical
+            and not self._mean_is_logits
+            and not self._use_deterministic_mean
+        )
+
     def forward(self, obs: Tensor) -> Tensor:
         obs = self._normalize(obs)
-        logits = _logits_from_forward(self.agent.forward(obs))  # type: ignore[operator]
+        logits = _logits_from_forward(self._agent_forward(obs))
         self._ensure_branch(logits)
         if self._is_categorical:
             return torch.argmax(logits, dim=-1)
-        if self._mean_is_logits:
-            return logits
-        return self.agent.build_distribution(logits).mean  # type: ignore[operator]
+        return self._continuous_mean(logits)
 
 
 def _import_onnx() -> None:
     try:
         import onnx  # noqa: F401
+        import onnxscript  # noqa: F401
     except ImportError as exc:
         raise ImportError(
             "ONNX export requires the optional deploy extra. "
@@ -108,16 +144,24 @@ def export_to_onnx(
     *,
     example_obs: Tensor,
     normalizer: NormMeanStd | None = None,
-    opset: int = 17,
+    opset: int = 18,
+    dynamic_batch: bool = True,
 ) -> Path:
     """Export a deterministic deployment policy to ONNX.
+
+    Uses the torch.export-based ONNX exporter when possible (``dynamo=True``).
+    Falls back to the legacy exporter when the continuous path must call
+    ``Distribution.mean`` (exotic dists without ``deterministic_mean``).
+    Requires the optional ``[deploy]`` extra.
 
     Args:
         agent: Agent with ``forward`` and ``build_distribution``.
         path: Destination ``.onnx`` file path.
         example_obs: Batched float32 observation used for tracing.
         normalizer: Optional running obs normalizer; stats are frozen into the graph.
-        opset: ONNX opset version.
+        opset: ONNX opset version (default 18).
+        dynamic_batch: If True, mark batch dim 0 of ``obs`` (and action when
+            applicable) as dynamic so ORT accepts other batch sizes.
 
     Returns:
         Path to the written ONNX file.
@@ -148,14 +192,21 @@ def export_to_onnx(
     policy = DeploymentPolicy(export_agent, normalizer, example_obs=example_obs)
     policy.eval()
 
-    # dynamo=False: more reliable for small MLP policies on current torch builds
-    torch.onnx.export(
-        policy,
-        (example_obs,),
-        str(path),
-        input_names=["obs"],
-        output_names=["action"],
-        opset_version=opset,
-        dynamo=False,
-    )
+    export_kwargs: dict[str, Any] = {
+        "input_names": ["obs"],
+        "output_names": ["action"],
+        "opset_version": opset,
+    }
+    use_dynamo = not policy.needs_legacy_onnx_exporter()
+    export_kwargs["dynamo"] = use_dynamo
+    if dynamic_batch:
+        if use_dynamo:
+            export_kwargs["dynamic_shapes"] = {"obs": {0: "batch"}}
+        else:
+            export_kwargs["dynamic_axes"] = {
+                "obs": {0: "batch"},
+                "action": {0: "batch"},
+            }
+
+    torch.onnx.export(policy, (example_obs,), str(path), **export_kwargs)
     return path

@@ -26,4 +26,6 @@ benchmarks/resources/results/*.json
 # scalability report figures ARE deliverables (REPORT.md embeds them on GitHub)
 !benchmarks/scalability/results/figures/*.png
 benchmarks/resources/results/figures/*.png
+# Superpowers local planning / SDD scratch (never commit)
 docs/superpowers/
+.superpowers/

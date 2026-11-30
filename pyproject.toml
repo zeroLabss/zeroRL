@@ -30,7 +30,7 @@ box2d = ["swig>=4.4.1", "box2d==2.3.10", "pygame-ce>=2.5.8"]
 render = ["pygame-ce>=2.5.8"]
 logging = ["wandb>=0.28.1", "tensorboard>=2.21.0"]
 benchmarks = ["stable-baselines3>=2.3.0", "matplotlib>=3.8.0", "fonttools==4.67.0", "torchrl>=0.14.1", "tensordict>=0.14.3", "psutil>=5.9.0"]
-deploy = ["onnx>=1.16.0", "onnxruntime>=1.18.0"]
+deploy = ["onnx>=1.16.0", "onnxscript>=0.1.0", "onnxruntime>=1.18.0"]
 all = ["zerorl[logging,box2d,render,benchmarks,deploy]"]
 
 
@@ -64,7 +64,6 @@ markers = [
 ]
 filterwarnings = [
     "ignore: `torch.jit.script_method` is deprecated:DeprecationWarning",
-    "ignore:.*legacy TorchScript-based ONNX export.*:DeprecationWarning",
 ]
 
 [build-system]

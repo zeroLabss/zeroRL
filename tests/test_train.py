@@ -393,11 +393,18 @@ class TestBaseTrainSaveModel:
 
     @pytest.mark.gpu
     @pytest.mark.filterwarnings(
+        "ignore:Exporting a model while it is in training mode.*:UserWarning",
+        "ignore:.*torchvision is not installed.*:UserWarning",
+        "ignore:.*isinstance\\(treespec, LeafSpec\\).*:FutureWarning",
+        "ignore:The model version conversion is not supported.*:UserWarning",
         "ignore:.*legacy TorchScript-based ONNX export.*:DeprecationWarning",
-        "ignore:The feature will be removed.*:DeprecationWarning:torch.onnx._internal.torchscript_exporter.utils",
+        "ignore:You are using the legacy TorchScript-based ONNX export.*:DeprecationWarning",
+        "ignore:The feature will be removed.*:DeprecationWarning",
+        "ignore:Converting a tensor to a Python boolean.*:torch.jit.TracerWarning",
     )
     def test_export_onnx_creates_file(self, tmp_path: Path, device: torch.device) -> None:
         pytest.importorskip("onnx")
+        pytest.importorskip("onnxscript")
         obs_dim, act_dim = 4, 2
         agent = MockAgent(obs_dim, act_dim)
         env = FakeVecEnv(

@@ -53,14 +53,10 @@ pull_request_rules:
       queue:
         name: default
 
-merge_queue:
-  mode: serial
-  max_parallel_checks: 2
-
-queue_rules:
-  - name: default
-    batch_size: 1
-    merge_method: squash
-    branch_protection_injection_mode: queue
-    queue_conditions:
+ - name: Update PR branch when behind main
+    conditions:
       - base = main
+      - update-bot = ready
+    actions:
+      update:
+        method: merge

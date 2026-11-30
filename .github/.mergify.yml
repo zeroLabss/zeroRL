@@ -1,0 +1,66 @@
+pull_request_rules:
+  - name: Label feature PRs
+    conditions:
+      - base = main
+      - head ~= ^feat/
+    actions:
+      label:
+        toggle:
+          - feature
+
+  - name: Label bug fixes
+    conditions:
+      - base = main
+      - head ~= ^fix/
+    actions:
+      label:
+        toggle:
+          - bug
+
+  - name: Label refactoring
+    conditions:
+      - base = main
+      - head ~= ^refactor/
+    actions:
+      label:
+        toggle:
+          - refactor
+
+  - name: Label documentation
+    conditions:
+      - base = main
+      - head ~= ^docs/
+    actions:
+      label:
+        toggle:
+          - documentation
+
+  - name: Detect merge conflicts
+    conditions:
+      - base = main
+      - conflict
+    actions:
+      label:
+        toggle:
+          - conflict
+
+  - name: Queue approved PRs
+    conditions:
+      - base = main
+      - -draft
+      - "#approved-reviews-by >= 1"
+    actions:
+      queue:
+        name: default
+
+merge_queue:
+  mode: serial
+  max_parallel_checks: 2
+
+queue_rules:
+  - name: default
+    batch_size: 1
+    merge_method: squash
+    branch_protection_injection_mode: queue
+    queue_conditions:
+      - base = main

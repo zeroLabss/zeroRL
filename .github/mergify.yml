@@ -59,4 +59,3 @@ pull_request_rules:
       - "#commits-behind > 0"
     actions:
       update:
-        method: merge

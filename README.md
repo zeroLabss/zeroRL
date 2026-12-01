@@ -42,7 +42,31 @@ uv pip install zerorl
 pip install zerorl
 ```
 
-The package depends on `torch`, `numpy`, `gymnasium`, `mujoco`, `tqdm`, and `imageio`. 
+The package depends on `torch`, `numpy`, `gymnasium`, `mujoco`, `tqdm`, and `imageio`.
+
+Optional extras:
+
+```bash
+uv pip install "zerorl[logging]"   # wandb + tensorboard
+uv pip install "zerorl[deploy]"    # ONNX export (onnx, onnxscript, onnxruntime)
+uv pip install "zerorl[all]"
+```
+
+### Export a trained policy to ONNX
+
+After training, export a deterministic policy (argmax / Gaussian mean), optionally with observation normalization baked into the graph:
+
+```python
+from zerorl.deploy import export_to_onnx
+
+# Standalone (immediate mode / custom loops)
+export_to_onnx(agent, ".checkpoints/my_agent.onnx", example_obs=obs, normalizer=normalizer)
+
+# Or via the training orchestrator (opt-in)
+trainer.train(save_model=True, export_onnx=True)  # writes model_path with .onnx suffix
+```
+
+Requires `zerorl[deploy]` (also pins `torch>=2.5` for the dynamo ONNX exporter). The graph inputs `obs` and outputs `action`. Batch size is dynamic by default (`dynamic_batch=True`). Continuous factory agents set `onnx_mean_is_logits=True`. For exotic continuous policies, implement `deterministic_mean(logits)` (preferred) or rely on the legacy-exporter fallback via `Distribution.mean`.
 
 ## Choose Your Level of Control
 

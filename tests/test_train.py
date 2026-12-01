@@ -393,6 +393,53 @@ class TestBaseTrainSaveModel:
         assert os.path.exists(cfg.model_path)
         env.close()
 
+    @pytest.mark.gpu
+    @pytest.mark.filterwarnings(
+        "ignore:Exporting a model while it is in training mode.*:UserWarning",
+        "ignore:.*torchvision is not installed.*:UserWarning",
+        "ignore:.*isinstance\\(treespec, LeafSpec\\).*:FutureWarning",
+        "ignore:The model version conversion is not supported.*:UserWarning",
+        "ignore:.*legacy TorchScript-based ONNX export.*:DeprecationWarning",
+        "ignore:You are using the legacy TorchScript-based ONNX export.*:DeprecationWarning",
+        "ignore:The feature will be removed.*:DeprecationWarning",
+        "ignore:Converting a tensor to a Python boolean.*:torch.jit.TracerWarning",
+    )
+    def test_export_onnx_creates_file(self, tmp_path: Path, device: torch.device) -> None:
+        pytest.importorskip("onnx")
+        pytest.importorskip("onnxscript")
+        obs_dim, act_dim = 4, 2
+        agent = MockAgent(obs_dim, act_dim)
+        env = FakeVecEnv(
+            num_envs=1, obs_dim=obs_dim, act_dim=act_dim, steps_until_done=(100,), auto_reset=True
+        )
+        buf = Buffer(
+            capacity=8,
+            num_envs=1,
+            schema={
+                "state": (obs_dim,),
+                "action": (),
+                "reward": (),
+                "terminated": (),
+                "truncated": (),
+                "entropy": (),
+                "value": (),
+                "final_value": (),
+                "log_prob": (),
+            },
+            device=device,
+        )
+        cfg = _make_train_config(tmp_path, device)
+        cfg.rollout_steps = 8
+        cfg.timestamp = 8
+        cfg.num_envs = 1
+        trainer = BaseTrain(
+            agent, env, buf, _mock_update_weights, cfg, AlgoConfig(), require_buffer_size=1
+        )
+        trainer.train(export_onnx=True)
+        onnx_path = Path(cfg.model_path).with_suffix(".onnx")
+        assert onnx_path.exists()
+        env.close()
+
 
 class TestBaseTrainLogMetrics:
     @pytest.mark.gpu

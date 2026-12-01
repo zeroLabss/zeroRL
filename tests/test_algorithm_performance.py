@@ -121,3 +121,39 @@ def test_ok_row_metrics_aggregate_with_provenance() -> None:
     entry = report["metrics"]["learning.final_return"]
     assert entry["delta_mean"] == 100.0
     assert entry["pct_change"] > 0
+
+
+def test_distinct_dirty_fingerprints_warn_within_side() -> None:
+    """Content-fingerprinted dirty rows: same HEAD, different uncommitted
+    edits -> distinct sha strings -> the mixed-revision warning fires
+    (a bare '+dirty' would collapse and silently bypass the check)."""
+    cand = [_row(sha="abc123+dirty.aaaa1111"),
+            _row(sha="abc123+dirty.bbbb2222", seed=1)]
+    base = [_row(sha="def456"), _row(sha="def456", seed=1)]
+    warnings = _matched_conditions(cand, base)
+    assert any(w.startswith("candidate rows span 2 revisions") for w in warnings)
+    assert not any(w.startswith("baseline rows span") for w in warnings)
+
+
+def test_identical_dirty_fingerprint_does_not_warn() -> None:
+    """Same dirty state twice (e.g. two seeds of one invocation) is ONE
+    treatment — pooling is correct, no warning."""
+    cand = [_row(sha="abc123+dirty.aaaa1111"),
+            _row(sha="abc123+dirty.aaaa1111", seed=1)]
+    base = [_row(sha="def456"), _row(sha="def456", seed=1)]
+    warnings = _matched_conditions(cand, base)
+    assert not any("span" in w for w in warnings)
+
+
+def test_git_sha_dirty_fingerprint_format() -> str | None:
+    """git_sha() on a dirty tree must carry a content fingerprint, not a
+    bare '+dirty' (stability + format; clean trees record the plain sha)."""
+    from benchmarks.scalability.results_schema import git_sha
+
+    a, b = git_sha(), git_sha()
+    assert a == b, "same tree state must fingerprint identically"
+    if "+dirty" in a:
+        prefix, fp = a.split("+dirty", 1)
+        assert len(prefix) == 40 and prefix.isalnum()  # 40-hex HEAD
+        assert fp.startswith(".") and len(fp) == 1 + 8, a
+    return None

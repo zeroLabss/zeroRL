@@ -144,11 +144,13 @@ class BaseTrain:
         Stores each transition in the buffer and bookkeeps episode-end
         rewards (terminated | truncated). Builds the per-step "final_value"
         column for GAE:
-        - truncated steps: bootstrap value from get_last_obs, which reads
-          the pre-reset observation under the legacy key
-          info["final_observation"] (gymnasium >=1.0 emits "final_obs"
-          instead, so on modern gymnasium the truncation bootstrap stays
-          inactive and truncated steps get final_value=0).
+        - truncated steps: bootstrap value from get_last_obs, which reads the
+          pre-reset observation (info["final_obs"] on gymnasium >= 1.0,
+          info["final_observation"] on <= 0.28). Under SAME_STEP autoreset the
+          observation already in next_state belongs to the NEW episode, so this
+          pre-reset observation is the only correct source for the truncated
+          bootstrap; it is processed with update=False so evaluation never
+          moves the normalizer statistics.
         - last rollout step (done or not): bootstrap with V(next_state).
         - terminated steps: 0 (episode truly ended).
 

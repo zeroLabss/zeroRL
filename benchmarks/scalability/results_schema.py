@@ -109,7 +109,21 @@ def git_sha() -> str:
             timeout=10,
             check=False,
         )
-        return out.stdout.strip() or "unknown"
+        sha = out.stdout.strip() or "unknown"
+        if sha == "unknown":
+            return sha
+        # Flag rows recorded from a dirty tree: their results cannot be
+        # traced to a single commit (matches append_row provenance needs).
+        status = subprocess.run(
+            ["git", "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if status.returncode == 0 and status.stdout.strip():
+            sha += "+dirty"
+        return sha
     except Exception:  # pragma: no cover
         return "unknown"
 

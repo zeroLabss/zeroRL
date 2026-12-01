@@ -294,15 +294,15 @@ def evaluate_hopper_gif(
     if frames:
         durations = [frame_duration] * len(frames)
         durations[-1] = min(500, frame_duration * 8)
-        imageio.mimsave(out0, frames, duration=durations)
-        imageio.mimsave(out1, frames, duration=durations)
+        imageio.mimsave(out0, frames, duration=durations)  # type: ignore[arg-type]
+        imageio.mimsave(out1, frames, duration=durations)  # type: ignore[arg-type]
 
     summary = {
         "dx": float(best["dx"]),  # type: ignore[arg-type]
-        "steps": int(best["steps"]),  # type: ignore[arg-type]
+        "steps": int(best["steps"]),  # type: ignore[call-overload, arg-type]
         "truncated": bool(best["truncated"]),
         "terminated": bool(best["terminated"]),
-        "trial": int(best["trial"]),  # type: ignore[arg-type]
+        "trial": int(best["trial"]),  # type: ignore[call-overload, arg-type]
         "n_frames": len(frames),
     }
     print(
@@ -358,7 +358,7 @@ def run_immediate(
         timestamp=timestamp,
         rollout_steps=rollout_steps,
         num_envs=num_envs,
-        device=device
+        device=device  # type: ignore[arg-type]
     )
     algo_cfg = AlgoConfig(
         lr=3e-4,
@@ -411,7 +411,7 @@ def run_immediate(
     log = create_logger(cfg, algo_cfg, use_wandb=use_wandb, use_tb=use_tb)
 
     reward_tensor = torch.zeros(cfg.num_envs, device=cfg.device)
-    state, _ = env.reset(seed=seeds)
+    state, _ = env.reset(seed=seeds)  # type: ignore[var-annotated]
     obs_shape = getattr(env, "single_observation_space", env.observation_space)
 
     for step in tqdm(range(cfg.num_update), desc="hopper-immediate"):
@@ -421,13 +421,13 @@ def run_immediate(
             with torch.inference_mode():
                 outputs = agent.get_action(state_processed)
             action = to_env_action(outputs["action"], env)
-            next_state, reward, terminated, truncated, info = env.step(action)
+            next_state, reward, terminated, truncated, info = env.step(action)  # type: ignore[var-annotated]
             outputs_final = {"next_state": next_state, "reward": reward,
                              "terminated": terminated, "truncated": truncated,
                              "info": info, **outputs}
             outputs_final = parse_dict_to_tensor(outputs_final, device=cfg.device)
             next_state_t = outputs_final.pop("next_state")
-            info = outputs_final.pop("info")
+            info = outputs_final.pop("info", {})
             is_term = outputs_final["terminated"] > 0
             is_trunc = outputs_final["truncated"] > 0
             done = is_term | is_trunc
@@ -435,7 +435,7 @@ def run_immediate(
             # limit, where get_last_obs supplies the pre-reset observation.
             final_value = torch.zeros(cfg.num_envs, device = cfg.device)
             if is_trunc.any():
-                last_obs = get_last_obs(info, cfg.num_envs, obs_shape.shape, cfg.device)
+                last_obs = get_last_obs(info, cfg.num_envs, obs_shape.shape, cfg.device)  # type: ignore[arg-type]
                 if last_obs is not None:
                     with torch.inference_mode():
                         last_obs_processed = processing_state(last_obs, normalizer, update=True, device=cfg.device)
@@ -476,7 +476,7 @@ def run_immediate(
         losses = ppo_func(agent, optimizer, buffer, algo_cfg, scheduler)
 
         mean_reward = float(np.mean(episodic_reward[-10:])) if episodic_reward else 0.0
-        metrics = {"train/mean_episode_reward": mean_reward}
+        metrics: dict = {"train/mean_episode_reward": mean_reward}
         for k, v in losses.items():
             metrics[f"train/{k}"] = v
         log(metrics, step)

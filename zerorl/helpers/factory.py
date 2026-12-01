@@ -122,6 +122,8 @@ class ActorCriticAgent(BaseAgent):
         super().__init__()
 
         self.is_discrete = is_discrete
+        # Continuous factory Normal uses loc=logits; declare for ONNX export.
+        self.onnx_mean_is_logits = not is_discrete
         self.hidden_dim = hidden_dim
         self.input_dim = input_dim
         self.output_dim = output_dim
@@ -208,6 +210,8 @@ class PolicyAgent(BaseAgent):
         super().__init__()
 
         self.is_discrete = is_discrete
+        # Continuous factory Normal uses loc=logits; declare for ONNX export.
+        self.onnx_mean_is_logits = not is_discrete
         self.hidden_dim = hidden_dim
         self.input_dim = input_dim
         self.output_dim = output_dim

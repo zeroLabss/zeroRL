@@ -4,10 +4,18 @@ There are deliberately NO thresholds here — a candidate revision is judged
 by a human reading the reported deltas under matched conditions (same env,
 budget, config, seeds, eval protocol). Mismatches are surfaced as warnings,
 not raised as errors.
+
+Revision identity (git_sha) is PROVENANCE, not a matching condition: a
+candidate revision is expected to differ from the baseline — that difference
+is reported under "provenance", never as a mismatch warning. What still
+gates comparability: env, budget, config, eval protocol, and rows SPANNING
+multiple revisions within one side (appended across code changes mix
+treatments inside a single summary_stats distribution).
 """
 
 from __future__ import annotations
 
+import json
 from typing import Any, Sequence
 
 from benchmarks.scalability.scaling_metrics import summary_stats
@@ -22,9 +30,30 @@ COMPARE_KEYS = (
 )
 
 
+def _condition_key(value: Any) -> str:
+    """Hashable, order-insensitive representation for set comparison.
+
+    ``eval_seeds`` is a list and ``config`` a dict — putting them straight
+    into a set raised TypeError on every real row.
+    """
+    try:
+        return json.dumps(value, sort_keys=True, default=str)
+    except TypeError:  # pragma: no cover - non-JSON scalar fallback
+        return str(value)
+
+
+def _revision_set(rows: Sequence[dict]) -> list[str]:
+    """Sorted unique git_sha values across all rows (incl. failed)."""
+    return sorted({r["git_sha"] for r in rows if r.get("git_sha")})
+
+
 def _matched_conditions(candidate: Sequence[dict],
                         baseline: Sequence[dict]) -> list[str]:
-    """Warnings when the two sets were not run under matched conditions."""
+    """Warnings when the two sets were not run under matched conditions.
+
+    git_sha is deliberately NOT a cross-set condition (see module
+    docstring); only revision MIXING within one side warns.
+    """
     warnings: list[str] = []
     ok_c = [r for r in candidate if r.get("status") == "ok"]
     ok_b = [r for r in baseline if r.get("status") == "ok"]
@@ -41,15 +70,26 @@ def _matched_conditions(candidate: Sequence[dict],
          lambda r: r.get("transitions", {}).get("actual")),
         ("eval_seeds", lambda r: r.get("eval_seeds")),
         ("config", lambda r: r.get("config")),
-        ("git_sha", lambda r: r.get("git_sha")),
     ):
-        c_vals = {getter(r) for r in ok_c}
-        b_vals = {getter(r) for r in ok_b}
-        if c_vals and b_vals and c_vals != b_vals:
+        c_items = [getter(r) for r in ok_c]
+        b_items = [getter(r) for r in ok_b]
+        c_keys = {_condition_key(v) for v in c_items}
+        b_keys = {_condition_key(v) for v in b_items}
+        if c_keys and b_keys and c_keys != b_keys:
             warnings.append(
-                f"{field} differs between candidate {sorted(map(str, c_vals))} "
-                f"and baseline {sorted(map(str, b_vals))} — deltas are not "
+                f"{field} differs between candidate "
+                f"{sorted({str(v) for v in c_items})} and baseline "
+                f"{sorted({str(v) for v in b_items})} — deltas are not "
                 "apples-to-apples"
+            )
+    # Revision MIXING within one side: the only git_sha defect that does
+    # break attribution. Cross-side sha difference is provenance (below).
+    for side, rows in (("candidate", ok_c), ("baseline", ok_b)):
+        shas = _revision_set(rows)
+        if len(shas) > 1:
+            warnings.append(
+                f"{side} rows span {len(shas)} revisions: {shas} — rows were "
+                "appended across code changes; summary stats mix treatments"
             )
     return warnings
 
@@ -63,6 +103,12 @@ def compare(candidate: Sequence[dict], baseline: Sequence[dict]) -> dict[str, An
         "thresholds": None,          # NO thresholds are defined (by design)
         "n_candidate": len(candidate),
         "n_baseline": len(baseline),
+        # Provenance: which revisions produced each side. Expected to
+        # differ — never a warning (see module docstring).
+        "provenance": {
+            "candidate": _revision_set(candidate),
+            "baseline": _revision_set(baseline),
+        },
         "warnings": _matched_conditions(candidate, baseline),
         "metrics": {},
     }

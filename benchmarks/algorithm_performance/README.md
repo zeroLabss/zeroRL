@@ -77,6 +77,13 @@ A future candidate revision is compared to a reference by re-running the
 candidate/baseline `summary_stats` (mean/std/min/max over all ok seeds),
 `delta_mean`, and `pct_change`, plus warnings when conditions differ.
 
+Revision identity (`git_sha`) is **provenance, not a matching condition**:
+candidate and baseline are expected to run different commits, so a sha
+difference is reported under `report["provenance"]` (both sides, sorted)
+and never as a warning. What still warns: env/budget/config/eval-protocol
+mismatches, and rows *spanning multiple revisions within one side*
+(append-mode mixing of treatments).
+
 **NO thresholds are defined yet** — deltas are reported for human judgment
 only; there is no automatic pass/fail. A `--smoke` run validates the
 pipeline only and does **not** demonstrate learning.

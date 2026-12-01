@@ -16,7 +16,7 @@ from zerorl.processing import NormMeanStd
 try:
     from torch.export import Dim as _ExportDim
 except ImportError:  # pragma: no cover - older torch without export.Dim
-    _ExportDim = None
+    _ExportDim = None #type: ignore
 
 
 def _require_export_contract(agent: Any) -> None:
@@ -45,6 +45,8 @@ class DeploymentPolicy(nn.Module):
 
     Does not permanently change the wrapped agent's ``training`` flag.
     """
+    norm_mean: Tensor
+    norm_var: Tensor
 
     def __init__(
         self,

@@ -47,6 +47,22 @@ def _revision_set(rows: Sequence[dict]) -> list[str]:
     return sorted({r["git_sha"] for r in rows if r.get("git_sha")})
 
 
+def _config_condition(value: Any) -> Any:
+    """Config with per-repetition fields stripped before set comparison.
+
+    ``seed`` varies across rows of one campaign BY DESIGN (a campaign is
+    N seeds of one treatment). Including it made the config check report
+    a mismatch whenever a single-seed candidate was compared against a
+    multi-seed baseline — real rows: CI seed 0 vs official seeds 0-4,
+    every hyperparameter identical, yet "deltas are not apples-to-apples"
+    fired. Seed-set differences are surfaced separately in
+    _matched_conditions.
+    """
+    if isinstance(value, dict):
+        return {k: v for k, v in value.items() if k != "seed"}
+    return value
+
+
 def _matched_conditions(candidate: Sequence[dict],
                         baseline: Sequence[dict]) -> list[str]:
     """Warnings when the two sets were not run under matched conditions.
@@ -69,7 +85,7 @@ def _matched_conditions(candidate: Sequence[dict],
         ("actual_transitions",
          lambda r: r.get("transitions", {}).get("actual")),
         ("eval_seeds", lambda r: r.get("eval_seeds")),
-        ("config", lambda r: r.get("config")),
+        ("config", lambda r: _config_condition(r.get("config"))),
     ):
         c_items = [getter(r) for r in ok_c]
         b_items = [getter(r) for r in ok_b]
@@ -82,6 +98,17 @@ def _matched_conditions(candidate: Sequence[dict],
                 f"{sorted({str(v) for v in b_items})} — deltas are not "
                 "apples-to-apples"
             )
+    # Repetition-dimension mismatch: deliberately kept OUT of `config`
+    # (see _config_condition) but still a real condition — a 1-seed
+    # candidate vs a 5-seed baseline has incomparable dispersion.
+    c_seeds = sorted({r["seed"] for r in ok_c if r.get("seed") is not None})
+    b_seeds = sorted({r["seed"] for r in ok_b if r.get("seed") is not None})
+    if c_seeds and b_seeds and c_seeds != b_seeds:
+        warnings.append(
+            f"seeds differ between candidate {c_seeds} and baseline "
+            f"{b_seeds} — repetition counts differ "
+            f"(n={len(ok_c)} vs n={len(ok_b)}); std not comparable"
+        )
     # Revision MIXING within one side: the only git_sha defect that does
     # break attribution. Cross-side sha difference is provenance (below).
     for side, rows in (("candidate", ok_c), ("baseline", ok_b)):

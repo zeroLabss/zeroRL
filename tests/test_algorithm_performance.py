@@ -157,3 +157,24 @@ def test_git_sha_dirty_fingerprint_format() -> str | None:
         assert len(prefix) == 40 and prefix.isalnum()  # 40-hex HEAD
         assert fp.startswith(".") and len(fp) == 1 + 8, a
     return None
+
+
+def test_config_ignores_seed_but_seed_set_still_warns() -> None:
+    """Real-data regression: CI runs seed 0, official baseline seeds 0-4.
+    `seed` lives inside config and varies by design across one campaign's
+    rows, so the config check fired a false 'deltas are not
+    apples-to-apples' warning even when every hyperparameter matched."""
+    cand = [_row(seed=0, config={"lr": 3e-4, "seed": 0, "budget": 400000})]
+    base = [_row(seed=s, config={"lr": 3e-4, "seed": s, "budget": 400000})
+            for s in range(5)]
+    warnings = _matched_conditions(cand, base)
+    assert not any(w.startswith("config differs") for w in warnings)
+    assert any(w.startswith("seeds differ") for w in warnings)
+
+
+def test_config_hyperparameter_drift_still_warns_after_seed_strip() -> None:
+    """Stripping seed must not blind the config check to real drift."""
+    cand = [_row(config={"lr": 1e-4, "seed": 0})]
+    base = [_row(config={"lr": 3e-4, "seed": 0})]
+    warnings = _matched_conditions(cand, base)
+    assert any(w.startswith("config differs") for w in warnings)

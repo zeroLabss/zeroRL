@@ -30,3 +30,6 @@ benchmarks/resources/results/figures/*.png
 # Superpowers local planning / SDD scratch (never commit)
 docs/superpowers/
 .superpowers/
+# Local dataset smoke downloads
+.data/
+

@@ -242,8 +242,10 @@ class _SeedPacedEnv(BaseEnv):
     Construction-time seeding (vectorize_env resets slot i with seed=i) sets
     the pace: even seed -> ends every 3 steps, odd seed -> effectively never.
     With truncate=True the episode ends by truncation instead of termination,
-    so tests can exercise the truncation bookkeeping path (its info dict is
-    empty, so get_last_obs finds no final-obs key and returns None).
+    so tests can exercise the truncation bookkeeping path. NOTE: step() returns
+    an empty info dict, but SyncVectorEnv (SAME_STEP) injects "final_obs" into
+    the batched info itself, so get_last_obs still resolves and the truncated
+    row gets a real, non-zero bootstrap value.
     """
     def __init__(self, truncate: bool = False):
         super().__init__()
@@ -616,10 +618,44 @@ class TestBaseTrainVectorizedRollout:
         data = buf.get_all()
         assert int(data["truncated"].sum().item()) == 1
         assert int(data["terminated"].sum().item()) == 0
-        # Note: no final_value assertion here — get_last_obs reads the legacy
-        # info["final_observation"] key, which gymnasium >=1.0 no longer emits
-        # (it emits "final_obs"), so the truncation bootstrap is currently
-        # inactive and truncated rows carry final_value=0.
+        # No final_value assertion here by design; the bootstrap invariant is
+        # asserted separately in test_rollout_truncation_bootstraps_final_value.
+        # (The sub-env's info is empty, yet SyncVectorEnv injects "final_obs",
+        # so get_last_obs resolves and this row's final_value is non-zero.)
+        env.close()
+
+    @pytest.mark.gpu
+    def test_rollout_truncation_bootstraps_final_value(self, tmp_path: Path, device: torch.device) -> None:
+        """Truncated rows must carry a non-zero final_value (GAE bootstrap).
+
+        SyncVectorEnv (SAME_STEP) injects "final_obs" into the batched info
+        even though the mock sub-env returns {}, so get_last_obs resolves and
+        rollout_phase stores V(pre-reset obs) on the truncated row. A
+        regression to final_value = 0 there would silently kill truncation
+        bootstrapping. Value head is randomly initialised: assert non-zero,
+        not a sign or exact float. terminated must stay 0 (time-limit only).
+        """
+        num_envs, obs_dim, act_dim = 2, 4, 2
+        rollout_steps = 5
+        agent = MockAgent(obs_dim, act_dim)
+        env = _SeedPacedEnv(truncate=True)
+        cfg = _make_train_config(tmp_path, device)
+        cfg.rollout_steps = rollout_steps
+        cfg.num_envs = num_envs
+        buf = Buffer(capacity=cfg.rollout_steps, num_envs=cfg.num_envs, schema={ "state": (obs_dim,), "reward": (), "terminated": (), "action": (), "log_prob": (), "entropy": (), "value": (), "truncated": (), "final_value": (), }, device=cfg.device)
+        trainer = BaseTrain(agent, env, buf, _mock_update_weights, cfg, AlgoConfig())
+        state, _ = trainer.env.reset(seed=[0, 1])
+        trainer.state = torch.as_tensor(state, dtype=torch.float32, device=device)
+        trainer.rollout_phase()
+        data = buf.get_all()
+        trunc_mask = data["truncated"] > 0
+        assert int(data["truncated"].sum().item()) == 1
+        assert int(data["terminated"].sum().item()) == 0
+        # Truncated row bootstraps V(pre-reset obs), never 0:
+        assert torch.all(torch.abs(data["final_value"][trunc_mask]) > 0)
+        # Last-step row: still-running envs bootstrap with V(next_state),
+        # also non-zero (the done slot keeps its truncation bootstrap).
+        assert torch.all(torch.abs(data["final_value"][-1]) > 0)
         env.close()
 
 

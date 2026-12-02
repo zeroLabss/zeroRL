@@ -284,11 +284,11 @@ def evaluate_hopper_gif(
             "score": score,
             "trial": trial,
         }
-        if best is None or score > best["score"]:  # type: ignore[operator]
+        if best is None or score > best["score"]:
             best = candidate
 
     assert best is not None
-    frames = best["frames"]  # type: ignore[assignment]
+    frames = best["frames"]
     out0 = f"{gif_path}_0.gif"
     out1 = f"{gif_path}_1.gif"
     if frames:
@@ -298,11 +298,11 @@ def evaluate_hopper_gif(
         imageio.mimsave(out1, frames, duration=durations)
 
     summary = {
-        "dx": float(best["dx"]),  # type: ignore[arg-type]
-        "steps": int(best["steps"]),  # type: ignore[arg-type]
+        "dx": float(best["dx"]),
+        "steps": int(best["steps"]),
         "truncated": bool(best["truncated"]),
         "terminated": bool(best["terminated"]),
-        "trial": int(best["trial"]),  # type: ignore[arg-type]
+        "trial": int(best["trial"]),
         "n_frames": len(frames),
     }
     print(
@@ -427,7 +427,7 @@ def run_immediate(
                              "info": info, **outputs}
             outputs_final = parse_dict_to_tensor(outputs_final, device=cfg.device)
             next_state_t = outputs_final.pop("next_state")
-            info = outputs_final.pop("info")
+            info = outputs_final.pop("info", {})
             is_term = outputs_final["terminated"] > 0
             is_trunc = outputs_final["truncated"] > 0
             done = is_term | is_trunc
@@ -476,7 +476,7 @@ def run_immediate(
         losses = ppo_func(agent, optimizer, buffer, algo_cfg, scheduler)
 
         mean_reward = float(np.mean(episodic_reward[-10:])) if episodic_reward else 0.0
-        metrics = {"train/mean_episode_reward": mean_reward}
+        metrics: dict = {"train/mean_episode_reward": mean_reward}
         for k, v in losses.items():
             metrics[f"train/{k}"] = v
         log(metrics, step)

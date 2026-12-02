@@ -13,3 +13,6 @@ repos:
         language: system
         types: [python]
         always_run: true
+        # Core-only: never pass staged filenames (they override pyproject
+        # files=["zerorl"] and drag tests/examples/benchmarks into scope).
+        pass_filenames: false

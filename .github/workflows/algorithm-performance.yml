@@ -1,0 +1,55 @@
+name: Algorithm Performance
+
+# Pendulum PPO learning baseline (report-only). Runs ONLY on push to main.
+# No metric thresholds: the job fails only when the run itself crashes
+# (run.py exits non-zero only if every seed fails). Result JSONL is uploaded
+# as an artifact for manual trend inspection. CI runner timings are NOT
+# comparable to developer machines — trend across CI runs only.
+
+on:
+  push:
+    branches: ["main"]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # Queue instead of cancelling: an in-flight baseline is never killed.
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  pendulum-baseline:
+    name: Pendulum PPO baseline (400k transitions, 1 seed)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d
+
+      - name: Set up Python 3.11
+        run: uv python install 3.11
+
+      - name: Sync dependencies
+        run: uv sync --all-extras --dev
+
+      - name: Run baseline (crash-only failure, no metric gates)
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+        run: >
+          uv run python -m benchmarks.algorithm_performance.run
+          --env Pendulum-v1 --seeds 0 --budget 400000 --device cpu
+          --output benchmarks/algorithm_performance/results/ci_pendulumv1_ppo.jsonl
+
+      # if: always() — upload partial rows even when a later seed crashes;
+      # completed seeds are already on disk (append-mode JSONL).
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: algorithm-performance-${{ github.sha }}
+          path: benchmarks/algorithm_performance/results/*.jsonl
+          retention-days: 30

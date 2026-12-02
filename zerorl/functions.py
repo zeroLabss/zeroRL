@@ -235,7 +235,7 @@ def parse_dict_to_tensor(output: dict[str, Any], device: torch.device = torch.de
         if output[k].dim() == 0: output[k] = output[k].unsqueeze(0)
     return output
 
-def parse_to_tensor(value: int | float | np.ndarray, device: torch.device = torch.device("cpu")) -> Tensor:
+def parse_to_tensor(value: int | float | np.number | np.ndarray, device: torch.device = torch.device("cpu")) -> Tensor:
     """Convert a scalar to a 1-D float32 tensor."""
     output = torch.as_tensor(value, dtype=torch.float32, device=device)
     if output.dim() == 0: output = output.unsqueeze(0)
@@ -250,11 +250,14 @@ def to_env_action(action: Tensor, env: Any) -> np.ndarray | Tensor:
 def get_last_obs(info: dict, num_envs: int, obs_dim: tuple, device: torch.device) -> Tensor | None:
     """Extract pre-reset observations of envs that ended this step.
 
-        Reads the ``info["final_observation"]`` key (pre-1.0 gymnasium vector
-        envs). NOTE: gymnasium >=1.0 emits ``final_obs`` instead, so on modern
-        gymnasium this returns None and the truncation bootstrap in
-        BaseTrain.rollout_phase stays inactive. Returns None when no env ended
-        this step; slots for envs that did NOT end are zero-filled.
+        Reads ``info["final_obs"]`` (gymnasium >= 1.0) and falls back to the
+        legacy ``info["final_observation"]`` (gymnasium <= 0.28), gated by the
+        matching ``_final_obs`` / ``_final_observation`` mask. Returns None
+        only when NO env ended this step (gymnasium then omits the key
+        entirely). Otherwise returns a ``(num_envs, *obs_dim)`` float32 tensor
+        whose slots for envs that did NOT end are zero-filled: callers must
+        mask with their own terminated/truncated flags rather than trust those
+        rows.
     """
     final_obs = info.get("final_obs", None)              # gymnasium >= 1.0
     if final_obs is None:

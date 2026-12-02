@@ -38,11 +38,11 @@ via `gym.make`. `mujoco` is a core dep.
   Rollout keys: `state, reward, terminated, truncated` + `get_action()` outputs
   (`action, log_prob, entropy, value`). Pass **true** `data["terminated"]` to
   `gae_compute` (do **not** OR with `truncated` — time-limit must still bootstrap).
-  The bootstrap VALUE for a truncated step is meant to come from the pre-reset
-  observation via `get_last_obs`; `get_last_obs` currently reads the legacy
-  `info["final_observation"]` key (pre-1.0 gymnasium). Gymnasium >=1.0 emits
-  `final_obs` instead, so on modern gymnasium `get_last_obs` returns None and
-  the truncation bootstrap stays INACTIVE (truncated steps get `final_value=0`).
+  The bootstrap VALUE for a truncated step comes from the pre-reset
+  observation via `get_last_obs`, which reads `info["final_obs"]`
+  (gymnasium >= 1.0) and falls back to the legacy
+  `info["final_observation"]` (gymnasium <= 0.28), gated by the matching
+  `_final_obs` mask. Verified empirically on gymnasium 1.3.0.
   Episode-end bookkeeping uses `terminated | truncated`. GAE writes
   `"advantage"` and `"return"`.
 - `BaseTrain` lives in `zerorl.helpers.train` (NOT `zerorl.train`). Wraps envs lacking
@@ -83,6 +83,12 @@ config, algo_config, *, seed=22, ...)` — env first. Import from full module pa
   SB3 + matplotlib live in the `benchmarks` optional extra
   (`uv pip install -e ".[benchmarks]"`) — a bare `uv sync` does NOT install
   them and may evict manually installed ones (torchrl/tensordict ARE core deps).
+- `benchmarks/algorithm_performance/` = PPO learning-quality + runtime benchmark
+  (`Pendulum-v1`/`Hopper-v5`; `python -m benchmarks.algorithm_performance.run`,
+  official budget 400_000, report-only `--baseline` compare — NO thresholds).
+  `results/*.jsonl` gitignored. CI: `.github/workflows/algorithm-performance.yml`
+  runs a 1-seed Pendulum 400k baseline ONLY on push to `main` and uploads the
+  JSONL as an artifact (crash-only failure; CI timings ≠ dev-box timings).
 - `benchmarks/resources/` = separate resource-consumption benchmark (process-tree CPU/memory, GPU telemetry, energy only when supported; `python -m benchmarks.resources.{run,plots,report}` → `benchmarks/resources/results/`) — scalability stays throughput-only.
 - `.opencode/agents/` workflow expects this file kept current.
 

@@ -11,6 +11,7 @@ import numpy as np
 import torch
 import gymnasium as gym
 from dataclasses import asdict
+from pathlib import Path
 from tqdm import tqdm
 from typing import Callable, Any
 from torch import Tensor
@@ -19,6 +20,7 @@ from torch.optim.lr_scheduler import LambdaLR
 from zerorl.helpers.agent import BaseAgent
 from zerorl.buffer import Buffer
 from zerorl.config import TrainConfig, AlgoConfig
+from zerorl.deploy import export_to_onnx
 from zerorl.processing import NormMeanStd
 from zerorl.errors import EmptyBufferError, assert_agent_contract
 from zerorl.logger import PhaseProfiler, PhaseMetrics, create_logger
@@ -144,11 +146,13 @@ class BaseTrain:
         Stores each transition in the buffer and bookkeeps episode-end
         rewards (terminated | truncated). Builds the per-step "final_value"
         column for GAE:
-        - truncated steps: bootstrap value from get_last_obs, which reads
-          the pre-reset observation under the legacy key
-          info["final_observation"] (gymnasium >=1.0 emits "final_obs"
-          instead, so on modern gymnasium the truncation bootstrap stays
-          inactive and truncated steps get final_value=0).
+        - truncated steps: bootstrap value from get_last_obs, which reads the
+          pre-reset observation (info["final_obs"] on gymnasium >= 1.0,
+          info["final_observation"] on <= 0.28). Under SAME_STEP autoreset the
+          observation already in next_state belongs to the NEW episode, so this
+          pre-reset observation is the only correct source for the truncated
+          bootstrap; it is processed with update=False so evaluation never
+          moves the normalizer statistics.
         - last rollout step (done or not): bootstrap with V(next_state).
         - terminated steps: 0 (episode truly ended).
 
@@ -206,7 +210,14 @@ class BaseTrain:
         # On évalue tous les 'evals' steps, et obligatoirement au tout dernier step
         return step % self.evals == 0 or step == self.config.num_update - 1
 
-    def train(self, *, save_model: bool = False, use_wandb: bool = False, use_tb: bool = False):
+    def train(
+        self,
+        *,
+        save_model: bool = False,
+        use_wandb: bool = False,
+        use_tb: bool = False,
+        export_onnx: bool = False,
+    ):
         """Run the full training loop.
 
         Repeats rollout -> update_weights -> log -> clear for num_update steps.
@@ -215,6 +226,7 @@ class BaseTrain:
             save_model: Whether to save the agent weights after training.
             use_wandb: Whether to log to Weights & Biases.
             use_tb: Whether to log to TensorBoard.
+            export_onnx: Whether to export a deterministic ONNX policy after training.
         """
         is_profile = self.config.profile
         is_cuda = True if str(self.device).startswith("cuda") else False
@@ -279,6 +291,21 @@ class BaseTrain:
         self.env.close()
         log.close()
         if save_model: self.save()
+        if export_onnx:
+            example = self.state
+            if not isinstance(example, Tensor) or example.numel() == 0:
+                example = torch.zeros((1, *self.obs_shape), dtype=torch.float32, device="cpu")
+            else:
+                example = example.detach().to(device="cpu", dtype=torch.float32)
+                if example.dim() == 1:
+                    example = example.unsqueeze(0)
+            onnx_path = Path(self.config.model_path).with_suffix(".onnx")
+            export_to_onnx(
+                self.agent,
+                onnx_path,
+                example_obs=example,
+                normalizer=self.normalizer,
+            )
 
     def try_agent(self, iterations: int = 1, gif_path: str | None = None):
         """Evaluate the agent and save a GIF."""

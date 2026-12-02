@@ -8,6 +8,7 @@ phases, budget accounting and status.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import platform
 import re
@@ -109,9 +110,53 @@ def git_sha() -> str:
             timeout=10,
             check=False,
         )
-        return out.stdout.strip() or "unknown"
+        sha = out.stdout.strip() or "unknown"
+        if sha == "unknown":
+            return sha
+        # Rows from a dirty tree get a CONTENT-FINGERPRINTED suffix: a
+        # bare "+dirty" has no entropy about what is dirty, so two runs
+        # with different uncommitted edits on the same HEAD would record
+        # the same value, collapse inside compare._revision_set(), and
+        # silently bypass the mixed-revision warning. Hashing the actual
+        # diff gives distinct dirty states distinct identities — the same
+        # way any commit changes the sha (see _dirty_fingerprint).
+        status = subprocess.run(
+            ["git", "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if status.returncode == 0 and status.stdout.strip():
+            sha += _dirty_fingerprint()
+        return sha
     except Exception:  # pragma: no cover
         return "unknown"
+
+
+def _dirty_fingerprint() -> str:
+    """``+dirty.<8-hex>`` suffix hashed over tracked diff + untracked paths.
+
+    Falls back to bare ``+dirty`` when hashing fails (git unavailable),
+    preserving the old flag-only behavior as a safe degradation.
+    """
+    try:
+        diff = subprocess.run(
+            ["git", "diff", "HEAD"],
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+        untracked = subprocess.run(
+            ["git", "ls-files", "--others", "--exclude-standard"],
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+        digest = hashlib.sha256(diff.stdout + b"\0" + untracked.stdout)
+        return "+dirty." + digest.hexdigest()[:8]
+    except Exception:  # pragma: no cover - git unavailable
+        return "+dirty"
 
 
 def make_row(

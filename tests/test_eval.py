@@ -81,8 +81,9 @@ class TestResolveEnvSpec:
     def test_none_id_falls_back_to_unwrapped_class(self) -> None:
         env = vectorize_env("CartPole-v1", num_envs=1)
         root_spec = env.envs[0].unwrapped.spec
+        assert root_spec is not None  # gymnasium envs always carry a spec
         old_id = root_spec.id
-        root_spec.id = None
+        root_spec.id = None  # type: ignore[assignment]  # deliberate monkeypatch
         try:
             resolved = _resolve_env_spec(env)
             assert isinstance(resolved, type)
@@ -230,8 +231,9 @@ class TestEvaluatePolicy:
         """Regression for C5: spec.id=None used to reach vectorize_env(None)."""
         env = vectorize_env("CartPole-v1", num_envs=1)
         root_spec = env.envs[0].unwrapped.spec
+        assert root_spec is not None  # gymnasium envs always carry a spec
         old_id = root_spec.id
-        root_spec.id = None
+        root_spec.id = None  # type: ignore[assignment]  # deliberate monkeypatch
         try:
             agent = ActorCriticAgent(4, 2, is_discrete=True)
             result = evaluate_policy(env, agent, seeds=[0],
@@ -376,6 +378,38 @@ class TestGetLastObs:
         assert out is not None
         assert out.shape == (2, 3)
         assert torch.count_nonzero(out) == 0
+
+    def test_modern_final_obs_with_mask(self) -> None:
+        # gymnasium >= 1.0: "final_obs" + "_final_obs" mask
+        obs0 = np.array([1.0, 2.0], dtype=np.float32)
+        info = {"final_obs": [obs0, None], "_final_obs": np.array([True, False])}
+        out = get_last_obs(info, 2, (2,), torch.device("cpu"))
+        assert out is not None
+        assert out.shape == (2, 2)
+        torch.testing.assert_close(out[0], torch.tensor([1.0, 2.0]))
+        assert out[1].tolist() == [0.0, 0.0]
+
+    def test_modern_final_obs_without_mask_defaults_all_true(self) -> None:
+        # mask key absent -> every slot is treated as ended
+        obs0 = np.array([1.0, 2.0], dtype=np.float32)
+        obs1 = np.array([3.0, 4.0], dtype=np.float32)
+        info = {"final_obs": [obs0, obs1]}
+        out = get_last_obs(info, 2, (2,), torch.device("cpu"))
+        assert out is not None
+        assert out.shape == (2, 2)
+        torch.testing.assert_close(out, torch.tensor([[1.0, 2.0], [3.0, 4.0]]))
+
+    def test_modern_final_obs_wins_over_legacy(self) -> None:
+        # both keys present -> modern "final_obs" takes precedence
+        info = {
+            "final_obs": [np.array([1.0, 2.0], dtype=np.float32)],
+            "_final_obs": np.array([True]),
+            "final_observation": [np.array([9.0, 9.0], dtype=np.float32)],
+            "_final_observation": np.array([True]),
+        }
+        out = get_last_obs(info, 1, (2,), torch.device("cpu"))
+        assert out is not None
+        torch.testing.assert_close(out, torch.tensor([[1.0, 2.0]]))
 
 
 # ---------------------------------------------------------------------------

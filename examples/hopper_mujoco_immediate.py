@@ -321,7 +321,7 @@ def run_immediate(
     num_envs: int = 16,
     rollout_steps: int = 512,
     seed: int = 42,
-    use_wandb: bool = False,
+    use_wandb: bool = True,
     use_tb: bool = False,
     save_gif: bool = True,
     gif_path: str = "hopper_immediate",
@@ -349,8 +349,6 @@ def run_immediate(
         The trained agent; save_checkpoints already wrote agent + normalizer
         to cfg.model_path.
     """
-    if device == "cuda" and not torch.cuda.is_available():
-        raise RuntimeError("cuda requested but torch.cuda.is_available() is False")
 
     cfg = TrainConfig(
         model_name=f"Hopper2D-{device}",
@@ -358,7 +356,7 @@ def run_immediate(
         timestamp=timestamp,
         rollout_steps=rollout_steps,
         num_envs=num_envs,
-        device=device
+        device=torch.device("cpu")
     )
     algo_cfg = AlgoConfig(
         lr=3e-4,
@@ -408,7 +406,7 @@ def run_immediate(
         optimizer,
         lambda step_: start_factor * (1.0 - (step_ / max(cfg.num_update, 1))),
     )
-    log = create_logger(cfg, algo_cfg, use_wandb=use_wandb, use_tb=use_tb)
+    log = create_logger(cfg, algo_cfg, use_wandb=True)
 
     reward_tensor = torch.zeros(cfg.num_envs, device=cfg.device)
     state, _ = env.reset(seed=seeds)

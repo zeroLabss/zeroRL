@@ -3,6 +3,7 @@
 Provides gae_compute(), ppo_loss(), and ppo_func() for computing GAE
 advantages, computing the clipped surrogate loss, and running the PPO
 optimization step.
+final_metrics = {}
 Reference: Schulman et al., "Proximal Policy Optimization Algorithms" (2017)
 """
 
@@ -128,8 +129,7 @@ def ppo_func(agent: BaseAgent,
         algo_config: AlgoConfig,
         scheduler: LambdaLR,
         *,
-        ppo_loss_func: Callable = ppo_loss,
-        ) ->  dict[str, Tensor]:
+        ppo_loss_func: Callable = ppo_loss) ->  dict[str, Tensor]:
     """Run a full PPO update on collected rollout data.
 
     Normalizes advantages into "adv_norm" (zero mean, unit std), then runs
@@ -190,7 +190,7 @@ def ppo_func(agent: BaseAgent,
                 optimizer.zero_grad(set_to_none=True)
                 torch.compiler.cudagraph_mark_step_begin()
                 global_losses: dict[str, Tensor] = ppo_backward(agent, params, buffers, algo_config, flat_data, idx)
-                torch.nn.utils.clip_grad_norm_(agent.parameters(), 0.5)
+                nn.utils.clip_grad_norm_(agent.parameters(), 0.5)
                 optimizer.step()
                 history.append({k: v.clone().detach() for k, v in global_losses.items()})
         return history

@@ -45,7 +45,7 @@ buffer = Buffer(capacity = cfg.rollout_steps,
 # everything else in the schema is written by the rollout loop below.
 optimizer = optim.Adam(agent.parameters(), lr=algo_cfg.lr, eps=1e-5)
 scheduler = LambdaLR(optimizer, lambda step_: 1.0 - (step_ / cfg.num_update))
-log = create_logger(cfg, algo_cfg, use_tb=True)
+log = create_logger(cfg, algo_cfg, use_wandb=True)
 reward_tensor = torch.zeros(cfg.num_envs, device=cfg.device)
 state, _ = env.reset(seed = seed)
 obs_shape = getattr(env, "single_observation_space", env.observation_space)

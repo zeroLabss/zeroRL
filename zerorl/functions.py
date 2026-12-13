@@ -423,6 +423,10 @@ def _collect(env: Any, store: DemonstrationStore, *, agents: tuple[BaseAgent, ..
     for a in agents:
         a.eval()
     e: Any = None
+    if max_steps <= 0:
+        raise ValueError("max_steps must be greater than 0")
+    if episodes <= 0:
+        raise ValueError("episodes must be greater than 0")
     try:
         e = gym.vector.SyncVectorEnv([_make_env_fn(env)], autoreset_mode=AutoresetMode.DISABLED)
         for ep in range(episodes):

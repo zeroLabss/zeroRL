@@ -1,3 +1,4 @@
+import shutil
 import json
 import os
 import time
@@ -25,8 +26,7 @@ class Episode:
 
 @dataclass(frozen=True)
 class ActionSpec:
-    kind: Literal["continuous", "discrete",
-                  "multi_discrete", "binary"]
+    kind: Literal["continuous", "discrete"]
     shape: tuple[int, ...]
     n: int | None = None
 
@@ -43,16 +43,19 @@ class DemonstrationStore:
                  action_spec: ActionSpec,
                  demo_name: str,
                  device = torch.device("cpu"),
-                 normalize: bool = False) -> None:
+                 normalize: bool = False,
+                 overwrite: bool = False) -> None:
         """``normalize`` declares whether ``observations`` are already
         normalized (what the agent acted on) or raw env output. It is recorded
         in the manifest so DemonstrationDataset can refuse a scale mismatch."""
         self.root = Path(root)
+        self.demo_root = self.root / demo_name
         self.state_spec = state_spec
         self.action_spec = action_spec
-        self.episodes_dir = self.root / demo_name / "episodes"
-        self.manifest_path = self.root / demo_name / "manifest.json"
+        self.episodes_dir = self.demo_root / "episodes"
+        self.manifest_path = self.demo_root / "manifest.json"
         self.episodes_dir.mkdir(parents=True, exist_ok=True)
+        if overwrite: shutil.rmtree(self.demo_root, ignore_errors=True)
         if self.manifest_path.exists():
             self.manifest = json.loads(self.manifest_path.read_text())
             # legacy manifests (pre-normalize) carry no key; keep the recorded
@@ -82,13 +85,20 @@ class DemonstrationStore:
     def add_episode(self, observation: Tensor,
                     actions: Tensor, done_type: Tensor|None = None,
                     metadata: dict[str, Any]|None = None) -> str:
+        reserved = _INTERNAL_KEYS.intersection(metadata or {})
         obs = observation
         act = actions
         t = obs.shape[0]
 
-        if obs.ndim != 2 or tuple(obs.shape[1:]) != self.state_spec.shape:
-            raise ValueError(f"Expected observations with shape (T, obs_dim), "
+        if reserved:
+            raise ValueError(f"Metadata contains reserved keys: {sorted(reserved)}")
+        if t <= 0:
+            raise ValueError("An episode must contain at least one step")
+        if obs.ndim < 2 or tuple(obs.shape[1:]) != self.state_spec.shape:
+            raise ValueError(f"Expected observations with shape (T, self.state_spec.shape), "
                              f"got {tuple(obs.shape)}")
+        if act.shape[0] != t:
+            raise ValueError(f"Observation/action length mismatch: {t} != {act.shape[0]}")
         if self.action_spec.kind == "discrete":
             if act.ndim != 1:
                 raise TypeError(f"discrete: expected (T,), got {tuple(act.shape)}")
@@ -103,9 +113,8 @@ class DemonstrationStore:
             act = act.to(torch.float32).clone()
 
         dt = (torch.as_tensor(done_type, dtype=torch.uint8, device = self.device) if done_type is not None else self._default_done(t))
-
-        if dt.shape[0] != t:
-            raise ValueError("donetype length mismatch")
+        if dt.shape != (t, ):
+            raise ValueError(f"Expected done_type shape ({t},), got {tuple(dt.shape)}")
 
         idx = len(self.manifest["episodes"]) + 1
         entry = {"episode_id": f"episode_{idx:06d}",

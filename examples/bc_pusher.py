@@ -19,7 +19,7 @@ import copy
 import shutil
 import torch
 from torch.utils.data import DataLoader
-from zerorl.algorithms.bc import bc_func
+from zerorl.algorithms.bc.bc import bc_func
 from zerorl.algorithms.ppo import easy_train_ppo
 from zerorl.config import AlgoConfig, TrainConfig
 from zerorl.helpers.factory import ActorCriticAgent
@@ -56,7 +56,7 @@ algo_cfg = AlgoConfig()
 print(f"[1/4] PPO expert: {cfg.timestamp:,} steps on {cfg.num_envs} envs "
       f"({cfg.num_update} updates)", flush=True)
 trainer = easy_train_ppo(ENV, cfg, algo_cfg, seed=SEED)
-trainer.train(use_wandb=True, export_onnx=True)
+trainer.train(use_wandb=True)
 expert, normalizer = trainer.agent, trainer.normalizer
 print(f"[1/4] done: normalizer={'on' if normalizer is not None else 'off'}",flush=True)
 
@@ -90,26 +90,27 @@ student = ActorCriticAgent(obs_n, act_n, is_discrete, hidden_dim=64).to(cfg.devi
 bc_cfg = AlgoConfig(lr=1e-3, epochs=20)  # bc_func reads epochs only
 opt = torch.optim.Adam(student.parameters(), lr=bc_cfg.lr)
 
-def fit(ids: list[str]) -> dict:
+def fit(ids: list[str]) -> float:
     # normalize=True must repeat the store's declaration: the student
     # trains on exactly the scale the expert acted on.
     ds = DemonstrationDataset(store, ids, normalize=normalizer is not None)
     dl = DataLoader(ds, batch_size=algo_cfg.batch_size, shuffle=True)
-    return bc_func(student, opt, bc_cfg, dl)
+    return float(bc_func(student, opt, bc_cfg, dl)["loss"])
 
 seed_ids = store.list_episodes(source="ppo_expert")
 print(f"[3/4] BC round 0 on {len(seed_ids)} expert episodes", flush=True)
-print(f"       loss {fit(seed_ids):.4f}", flush=True)
-bc_only = copy.deepcopy(student)
+print(f"loss {fit(seed_ids):.4f}", flush=True)
+bc_only = copy.deepcopy(student)   # snapshot for the round-0 comparison
 for k in range(DAGGER_ROUNDS):
     print(f"[3/4] DAgger round {k}: learner acts, expert labels", flush=True)
     collect_dagger_round(
         ENV, student, expert, store,
         device=cfg.device, dagger_round=k,
         seed=SEED + 100 * (k + 1),
-        episodes=EPISODES, max_steps=100,
-        normalizer=normalizer)
-    ids = store.list_episodes()
+        episodes=EPISODES, max_steps=100,   # Pusher's own limit
+        normalizer=normalizer,
+    )
+    ids = store.list_episodes()   # aggregate: expert + every round so far
     print(f"re-BC on {len(ids)} episodes -> loss {fit(ids):.4f}",flush=True)
 print(f"[3/4] done: {store.stats()}", flush=True)
 
@@ -117,9 +118,9 @@ print(f"[3/4] done: {store.stats()}", flush=True)
 print("[4/4] evaluating expert / bc-only / dagger student", flush=True)
 for name, ag in (("expert", expert), ("bc-only", bc_only),
                  (f"dagger({DAGGER_ROUNDS})", student)):
-    r = evaluate_policy(ENV, ag, EVAL_SEEDS, normalizer, False,
-                        cfg.device)
+    r = evaluate_policy(ENV, ag, EVAL_SEEDS, normalizer, False, cfg.device)
     print(f"  {name:12s} {r['mean']:9.1f} +- {r['std']:.1f}  "
           f"returns={['%.1f' % x for x in r['returns']]}", flush=True)
-trainer.try_agent(gif_path = "./expert.gif")
+
+trainer.try_agent(gif_path = "./expert")
 try_agent(ENV, student, cfg, gif_path = "./student.gif")

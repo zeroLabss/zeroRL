@@ -30,6 +30,7 @@ from zerorl.functions import (
         parse_dict_to_tensor,
         get_last_obs,
         env_step,
+        save_checkpoints,
         try_agent,
         derive_env_seeds,
         evaluate_policy)
@@ -212,6 +213,7 @@ class BaseTrain:
     def train(
         self,
         *,
+        save_model: bool = False,
         use_wandb: bool = False,
         use_tb: bool = False,
         export_onnx: bool = False,
@@ -221,6 +223,7 @@ class BaseTrain:
         Repeats rollout -> update_weights -> log -> clear for num_update steps.
 
         Args:
+            save_model: Whether to save the agent weights after training.
             use_wandb: Whether to log to Weights & Biases.
             use_tb: Whether to log to TensorBoard.
             export_onnx: Whether to export a deterministic ONNX policy after training.
@@ -287,6 +290,7 @@ class BaseTrain:
 
         self.env.close()
         log.close()
+        if save_model: self.save()
         if export_onnx:
             example = self.state
             if not isinstance(example, Tensor) or example.numel() == 0:
@@ -305,3 +309,7 @@ class BaseTrain:
     def try_agent(self, iterations: int = 1, gif_path: str | None = None):
         """Evaluate the agent and save a GIF."""
         try_agent(self.env, self.agent, self.config, normalizer = self.normalizer, iterations= iterations, gif_path = gif_path)
+
+    def save(self):
+        """Save agent weights and normalizer state to disk."""
+        save_checkpoints(self.agent, self.config.model_path, self.normalizer)

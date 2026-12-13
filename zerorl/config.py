@@ -56,8 +56,8 @@ class TrainConfig:
 
     @property
     def model_path(self):
-        """Checkpoint path: "{model_save_path}/{model_name}.pt"."""
-        return f"{self.model_save_path}/{self.model_name}.pt"
+        """Checkpoint path: "{model_save_path}/{model_name}.onnx"."""
+        return f"{self.model_save_path}/{self.model_name}.onnx"
 
     @model_path.setter
     def model_path(self, value: str) -> None:

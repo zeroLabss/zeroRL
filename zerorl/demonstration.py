@@ -9,7 +9,9 @@ from torch.utils.data import Dataset
 from torch import Tensor
 
 
-STEP, TERMINATED = 0, 1
+# done_type encoding, shared with both collectors in zerorl.functions.
+STEP, TERMINATED, TRUNCATED = 0, 1, 2
+
 _INTERNAL_KEYS = {"episode_id", "file", "num_steps", "obs_dim",
                   "action_dtype", "action_dim", "created_at"}
 
@@ -40,7 +42,11 @@ class DemonstrationStore:
                  state_spec: TensorSpec,
                  action_spec: ActionSpec,
                  demo_name: str,
-                 device = torch.device("cpu")) -> None:
+                 device = torch.device("cpu"),
+                 normalize: bool = False) -> None:
+        """``normalize`` declares whether ``observations`` are already
+        normalized (what the agent acted on) or raw env output. It is recorded
+        in the manifest so DemonstrationDataset can refuse a scale mismatch."""
         self.root = Path(root)
         self.state_spec = state_spec
         self.action_spec = action_spec
@@ -49,9 +55,13 @@ class DemonstrationStore:
         self.episodes_dir.mkdir(parents=True, exist_ok=True)
         if self.manifest_path.exists():
             self.manifest = json.loads(self.manifest_path.read_text())
+            # legacy manifests (pre-normalize) carry no key; keep the recorded
+            # value rather than the argument so re-opening never rewrites it.
+            self.manifest.setdefault("normalize", normalize)
         else:
             self.manifest = {"format_version": self.FORMAT_VERSION,
-                             "created_at": self._now(), "episodes": []}
+                             "created_at": self._now(), "episodes": [],
+                             "normalize": bool(normalize)}
             self._write_manifest()
         self.device = device
 
@@ -59,6 +69,12 @@ class DemonstrationStore:
     def _now(self): return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
 
     def _default_done(self, t: int) -> Tensor:
+        """Placeholder ending for an episode with no caller-supplied ``done_type``.
+
+        The final step is marked TERMINATED (1). A caller that knows the
+        episode was cut by a step limit MUST pass ``done_type`` explicitly
+        with TRUNCATED (2) — this default cannot tell the two apart.
+        """
         dt = torch.full((t,), STEP, dtype=torch.uint8)
         dt[-1] = TERMINATED
         return dt
@@ -100,7 +116,7 @@ class DemonstrationStore:
                  "action_dim": tuple(act.shape[1:]),
                 **(metadata or {}),
                 "created_at": self._now()}
-        path = self.root / entry["file"]
+        path = self.episodes_dir / Path(entry["file"]).name
         if path.exists():
             raise FileExistsError(f"{path.name} is already create")
         tmp = path.with_suffix(".tmp.pt")
@@ -130,7 +146,8 @@ class DemonstrationStore:
     def get_episode(self, episode_id: str) -> Episode:
         for e in self.manifest["episodes"]:
             if e["episode_id"] == episode_id:
-                blob = torch.load(self.root/e["file"], map_location="cpu", weights_only=True)
+                blob = torch.load(self.episodes_dir / Path(e["file"]).name,
+                                     map_location="cpu", weights_only=True)
                 return Episode(
                         episode_id = episode_id,
                         observations = blob["observations"],
@@ -164,8 +181,22 @@ class DemonstrationStore:
 
 
 class DemonstrationDataset(Dataset):
-    def __init__(self, store: DemonstrationStore, episode_ids: list[str]):
+    def __init__(self, store: DemonstrationStore, episode_ids: list[str],
+                 *, normalize: bool = False):
+        """``normalize`` must describe how the AGENT will consume these states.
+
+        A mismatch is a silent-wrong-answer bug: BC would fit to a different
+        input scale than the one the expert acted on and still report a
+        plausible loss, so we fail loudly instead.
+        """
         if not episode_ids: raise ValueError("DemonstrationDataset: no episodes selected")
+        stored = bool(store.manifest.get("normalize", False))
+        if stored != normalize:
+            raise ValueError(
+                f"normalization mismatch: demonstrations in {store.root} were "
+                f"collected with normalize={stored}, but this dataset is being "
+                f"built with normalize={normalize}. BC must train on exactly "
+                "the inputs the agent sees at rollout time.")
         obs, act = [], []
         for eid in episode_ids:
             ep = store.get_episode(eid)
@@ -177,4 +208,5 @@ class DemonstrationDataset(Dataset):
     def __len__(self): return len(self.obs)
 
     def __getitem__(self, index: int) -> dict:
-        return {"observation": {"state": self.obs[index]}, "action": self.act[index]}
+        # Keys are bc_loss()'s contract: data["states"], data["actions"].
+        return {"states": self.obs[index], "actions": self.act[index]}

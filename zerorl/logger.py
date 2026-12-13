@@ -75,6 +75,7 @@ class ProfileMetrics:
     duration_ms: float
     vram_peak_gb: float
 
+
 def profile(name:str, is_cuda:bool = False):
     """Decorator that measures execution time and optional VRAM usage."""
     def profile_func(func: Callable):

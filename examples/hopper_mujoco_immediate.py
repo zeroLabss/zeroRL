@@ -321,7 +321,7 @@ def run_immediate(
     num_envs: int = 16,
     rollout_steps: int = 512,
     seed: int = 42,
-    use_wandb: bool = True,
+    use_wandb: bool = False,
     use_tb: bool = False,
     save_gif: bool = True,
     gif_path: str = "hopper_immediate",
@@ -356,7 +356,7 @@ def run_immediate(
         timestamp=timestamp,
         rollout_steps=rollout_steps,
         num_envs=num_envs,
-        device=torch.device("cpu")
+        device=device
     )
     algo_cfg = AlgoConfig(
         lr=3e-4,
@@ -406,7 +406,7 @@ def run_immediate(
         optimizer,
         lambda step_: start_factor * (1.0 - (step_ / max(cfg.num_update, 1))),
     )
-    log = create_logger(cfg, algo_cfg, use_wandb=True)
+    log = create_logger(cfg, algo_cfg, use_wandb=use_wandb, use_tb=use_tb)
 
     reward_tensor = torch.zeros(cfg.num_envs, device=cfg.device)
     state, _ = env.reset(seed=seeds)

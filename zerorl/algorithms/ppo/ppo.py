@@ -3,7 +3,6 @@
 Provides gae_compute(), ppo_loss(), and ppo_func() for computing GAE
 advantages, computing the clipped surrogate loss, and running the PPO
 optimization step.
-final_metrics = {}
 Reference: Schulman et al., "Proximal Policy Optimization Algorithms" (2017)
 """
 

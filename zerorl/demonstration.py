@@ -1,3 +1,20 @@
+"""Crash-recoverable storage for imitation-learning demonstrations.
+
+Invariants this module exists to uphold:
+1. The manifest alone defines committed episodes - unreferenced files are
+   never promoted; a missing referenced file raises.
+2. Locks/journals/staging/backups live under ``<root>/.zerorl-internal/``
+   keyed by canonical store path, so stores can never see each other's artifacts.
+3. Overwrite phases are journaled BEFORE each mutation; recovery decides from
+   journal + live-store identity, never from directory existence.
+4. store_id/generation identify the store; a stale handle raises
+   StoreIdentityError instead of reading a successor's tensors.
+5. Writers serialize on a per-store FileLock; an ambiguous append commit is
+   resolved explicitly, never blind-rolled-back.
+
+Legacy (protocol v1) stores need explicit offline ``migrate()`` - old
+writers cannot be fenced by the lock.
+"""
 import hashlib
 import json
 import os
@@ -5,7 +22,6 @@ import shutil
 import tempfile
 import time
 import uuid
-
 import torch
 from dataclasses import dataclass
 from pathlib import Path
@@ -13,76 +29,20 @@ from typing import Any, Literal
 from filelock import FileLock
 from torch import Tensor
 from torch.utils.data import Dataset
+from zerorl.errors import (DemonstrationIntegrityError, StoreRecoveryError,
+                           LegacyMigrationRequiredError, CommitOutcomeUnknownError,
+                           StoreIdentityError)
 
 
 # done_type encoding, shared with both collectors in zerorl.functions.
 STEP, TERMINATED, TRUNCATED = 0, 1, 2
-
 _INTERNAL_KEYS = {"episode_id", "file", "num_steps", "obs_dim",
-                  "action_dtype", "action_dim", "created_at",
-                  "idempotency_key"}
-
-# Every file this module writes appears under a unique name ending in _TMP_SUFFIX
-# and is renamed into place only once it is complete and fsynced. Anything still
-# carrying the suffix at start-up is by definition incomplete.
+                  "action_dtype", "action_dim", "created_at", "idempotency_key"}
 _TMP_SUFFIX = ".tmp"
-
-# Reserved namespace (spec section 4): every lock, journal, staging and
-# backup directory this module creates lives HERE, keyed by store identity -
-# never as prefix-named siblings among user-visible store directories, so no
-# store can scan, adopt or delete another store's files by name.
 _INTERNAL_DIR = ".zerorl-internal"
-
-# A transaction journal must carry every field below and a known phase;
-# anything incomplete, unreadable or foreign fails closed with all artifacts
-# preserved (spec sections 4, 6 and 12).
-_JOURNAL_FIELDS = frozenset({
-    "transaction_id", "store_key", "store_name", "old_store_id",
+_JOURNAL_FIELDS = frozenset({"transaction_id", "store_key", "store_name", "old_store_id",
     "new_store_id", "old_generation", "new_generation", "phase"})
-_TX_PHASES = frozenset({
-    "prepared", "old_moved", "new_installed", "committed", "cleaned"})
-
-
-class DemonstrationIntegrityError(RuntimeError):
-    """The manifest and the files on disk disagree.
-
-    The manifest is authoritative: an episode it references must exist on disk,
-    and a file it does not reference is never promoted into an episode.
-    """
-
-
-class StoreRecoveryError(DemonstrationIntegrityError):
-    """An overwrite transaction could not be resolved safely.
-
-    Every artifact is preserved exactly as found: recovery never guesses,
-    never overwrites an unexpected live store and never deletes the last
-    known valid copy (spec section 6).
-    """
-
-
-class LegacyMigrationRequiredError(DemonstrationIntegrityError):
-    """The store's manifest carries no ``protocol_version``: it was written
-    by the legacy writer protocol, which the new interprocess lock CANNOT
-    fence (an old writer would keep publishing without taking it).
-
-    Stop every legacy writer against this store, then run the explicit
-    ``DemonstrationStore.migrate(...)`` procedure. Nothing is changed until
-    that succeeds.
-    """
-
-
-class CommitOutcomeUnknownError(RuntimeError):
-    """The manifest publish raised and it cannot be determined whether the
-    episode was committed (spec section 5).
-
-    Nothing was deleted: the episode file and all transaction artifacts are
-    preserved. Reopen the store to reconcile, or retry the append with the
-    same ``idempotency_key`` once the manifest is readable again.
-    """
-
-
-class StoreIdentityError(RuntimeError):
-    """This handle was opened on a store that has since been replaced."""
+_TX_PHASES = frozenset({"prepared", "old_moved", "new_installed", "committed", "cleaned"})
 
 
 def _dump(obj: Any) -> str:
@@ -93,16 +53,15 @@ def _dump(obj: Any) -> str:
         raise TypeError(f"Metadata can't serialized {e}") from e
 
 
-def _atomic_write_text(path: Path, text: str) -> None:
-    """Publish ``text`` at ``path`` via a unique temp file, fsync, rename."""
+def _atomic_write(path: Path, write) -> None:
+    """Publish ``write(fh)`` at ``path`` via a unique temp file, fsync, rename."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.",
-                               suffix=_TMP_SUFFIX)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=_TMP_SUFFIX)
     os.close(fd)
     tmp_path = Path(tmp)
     try:
-        with open(tmp_path, "w", encoding="utf-8") as fh:
-            fh.write(text)
+        with open(tmp_path, "wb") as fh:
+            write(fh)
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp_path, path)
@@ -111,8 +70,12 @@ def _atomic_write_text(path: Path, text: str) -> None:
         raise
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    _atomic_write(path, lambda fh: fh.write(text.encode("utf-8")))
+
+
 def _fsync_dir(path: Path) -> None:
-    """Best-effort directory fsync: make a completed rename durable in the
+    """fsync: make a completed rename durable in the
     parent directory (spec section 5, steps 12/16: "where supported").
 
     Platforms/filesystems without directory fsync are tolerated - the rename
@@ -157,49 +120,64 @@ class DemonstrationStore:
     # (store_id/generation/next_episode_index). A manifest without this
     # field is legacy and requires an explicit migration (spec section 8).
     PROTOCOL_VERSION = 2
+    # Set on every construction path (_open_or_create / _replace_store).
+    _store_id: str
+    _generation: int
 
     @staticmethod
     def _store_key(demo_root: Path) -> str:
-        """Stable key for a store's canonical location (spec section 4).
-
-        Derived from the RESOLVED path, so two handles that reach the same
-        real directory - even through different symlinks - share one lock and
-        one transaction namespace, and two distinct stores can never collide.
-        """
-        return hashlib.sha256(
-            os.path.realpath(str(demo_root)).encode("utf-8")
-        ).hexdigest()[:16]
+        """Stable key from the RESOLVED path (spec 4): two handles reaching
+        the same real directory share one lock/transaction namespace, and
+        two distinct stores can never collide."""
+        return hashlib.sha256(os.path.realpath(str(demo_root)).encode("utf-8")).hexdigest()[:16]
 
     @staticmethod
     def _validate_demo_name(demo_name: str) -> None:
-        """``demo_name`` must be ONE path component under ``root`` (spec section 5).
-
-        Recovery, locks and transactions address a store by its canonical
+        """``demo_name`` must be ONE path component under ``root`` (spec 5):
+        recovery, locks and transactions address a store by its canonical
         single-component location, so a nested or absolute name would be
-        silently unrecoverable. Express nesting through ``root`` instead:
-        DemonstrationStore(root="demonstrations/robot", demo_name="pusher").
-        ".zerorl-internal" is reserved for this module's locks/transactions.
+        silently unrecoverable - express nesting through ``root=`` instead.
         """
         if not isinstance(demo_name, str) or not demo_name.strip():
             raise ValueError(
                 "demo_name must be a non-empty single path component, "
                 f"got {demo_name!r}; express nesting through root=")
         if demo_name in (".", ".."):
-            raise ValueError(
-                f"demo_name {demo_name!r} is not a valid store name")
-        if "/" in demo_name or "\\" in demo_name or os.sep in demo_name:
-            raise ValueError(
-                f"demo_name {demo_name!r} must be a single path component "
-                "without separators; express nesting through root= "
-                "(e.g. root='demonstrations/robot', demo_name='pusher')")
-        if Path(demo_name).is_absolute() or os.path.isabs(demo_name):
-            raise ValueError(
-                f"demo_name {demo_name!r} must be relative, not absolute; "
-                "express nesting through root=")
+            raise ValueError(f"demo_name {demo_name!r} is not a valid store name")
         if demo_name == ".zerorl-internal":
             raise ValueError(
                 "demo_name '.zerorl-internal' is reserved for zeroRL's "
                 "internal locks and transactions")
+        # Separators imply absolute paths, so one guard covers both.
+        if "/" in demo_name or "\\" in demo_name or os.sep in demo_name:
+            raise ValueError(
+                f"demo_name {demo_name!r} must be a single relative path "
+                "component without separators; express nesting through "
+                "root= (e.g. root='demonstrations/robot', demo_name='pusher')")
+
+    def _setup(self, root: str | Path, state_spec: TensorSpec,
+               action_spec: ActionSpec, demo_name: str, device) -> None:
+        """Bind paths and the per-store lock. ``demo_name`` is validated
+        BEFORE any mkdir, so an invalid name leaves no partial directory
+        creation behind (spec section 9H)."""
+        self._validate_demo_name(demo_name)
+        self.root = Path(root)
+        self.demo_name = demo_name
+        self.demo_root = self.root / demo_name
+        self.state_spec = state_spec
+        self.action_spec = action_spec
+        self.episodes_dir = self.demo_root / "episodes"
+        self.manifest_path = self.demo_root / "manifest.json"
+        self.device = device
+        self._key = self._store_key(self.demo_root)
+        # Reserved namespace keyed by canonical store location (spec 4); the
+        # lock sits OUTSIDE the dir an overwrite swaps out, so it survives it.
+        self.root.mkdir(parents=True, exist_ok=True)
+        self._internal = self.root / _INTERNAL_DIR
+        (self._internal / "locks").mkdir(parents=True, exist_ok=True)
+        (self._internal / "transactions").mkdir(parents=True, exist_ok=True)
+        self._lock = FileLock(
+            str(self._internal / "locks" / f"{self._key}.lock"))
 
     def __init__(self, root: str | Path,
                  state_spec: TensorSpec,
@@ -212,34 +190,11 @@ class DemonstrationStore:
         normalized (what the agent acted on) or raw env output. It is recorded
         in the manifest so DemonstrationDataset can refuse a scale mismatch.
 
-        ``overwrite=True`` replaces any existing store with a fresh one using a
-        two-phase swap; the previous store stays recoverable until the swap has
-        fully succeeded.
+        ``overwrite=True`` replaces any existing store with a fresh one via a
+        journaled two-phase swap; the previous store stays recoverable until
+        the swap has fully succeeded.
         """
-        # Validate BEFORE any mkdir: an invalid name must leave no partial
-        # directory creation behind (spec section 9H).
-        self._validate_demo_name(demo_name)
-        self.root = Path(root)
-        self.demo_name = demo_name
-        self.demo_root = self.root / demo_name
-        self.state_spec = state_spec
-        self.action_spec = action_spec
-        self.episodes_dir = self.demo_root / "episodes"
-        self.manifest_path = self.demo_root / "manifest.json"
-        self.device = device
-        self._key = self._store_key(self.demo_root)
-
-        # All zeroRL-owned artifacts live in the reserved namespace, keyed by
-        # the canonical store location (spec section 4). The lock sits OUTSIDE
-        # the directory an overwrite swaps out, so it survives the replacement
-        # and excludes other processes from both halves of the swap.
-        self.root.mkdir(parents=True, exist_ok=True)
-        self._internal = self.root / _INTERNAL_DIR
-        (self._internal / "locks").mkdir(parents=True, exist_ok=True)
-        (self._internal / "transactions").mkdir(parents=True, exist_ok=True)
-        self._lock = FileLock(
-            str(self._internal / "locks" / f"{self._key}.lock"))
-
+        self._setup(root, state_spec, action_spec, demo_name, device)
         with self._lock:
             self._reject_unsafe_paths()
             self._recover_transactions()
@@ -262,14 +217,13 @@ class DemonstrationStore:
         try:
             disk = json.loads(text)
         except ValueError as e:
-            # Never reconstruct a corrupted manifest by guessing which files
-            # were meant to be committed (spec section 12).
+            # Never guess which files were meant to be committed (spec 12).
             raise DemonstrationIntegrityError(
                 f"manifest {self.manifest_path} is not valid JSON ({e}); "
                 "refusing to guess the committed episodes") from e
         if isinstance(disk, dict) and "protocol_version" not in disk:
-            # Do not silently adopt a legacy store while an older writer may
-            # still be active (spec section 8): adoption is explicit.
+            # Never silently adopt a legacy store an old writer may still
+            # be using (spec 8): adoption is explicit.
             raise LegacyMigrationRequiredError(
                 f"store {self.demo_root} uses the legacy storage protocol "
                 "(manifest has no protocol_version); legacy writers cannot "
@@ -280,12 +234,9 @@ class DemonstrationStore:
         return disk
 
     def _validate_manifest(self, disk: Any) -> None:
-        """Full structural validation of a parsed manifest (spec section 12).
-
-        Fields that only exist after the legacy migration (store_id,
-        generation, protocol_version, next_episode_index) are validated when
-        PRESENT; requiring their presence is the legacy gate's job.
-        """
+        """Full structural validation of a parsed manifest (spec 12).
+        Post-migration fields are validated when PRESENT; requiring their
+        presence is the legacy gate's job."""
         def bad(reason: str) -> None:
             raise DemonstrationIntegrityError(
                 f"manifest {self.manifest_path} failed validation: {reason}")
@@ -296,8 +247,7 @@ class DemonstrationStore:
             bad(f"unsupported format_version {disk.get('format_version')!r} "
                 f"(supported: {self.FORMAT_VERSION})")
         # Once protocol_version is declared the store is v2: identity and
-        # index fields are MANDATORY (legacy manifests are checked only when
-        # present - requiring them is the legacy gate's job).
+        # index fields are MANDATORY (legacy manifests: checked when present).
         has_v2 = "protocol_version" in disk
         if has_v2 and disk["protocol_version"] != self.PROTOCOL_VERSION:
             bad(f"unsupported protocol_version "
@@ -348,41 +298,30 @@ class DemonstrationStore:
                     or f[len("episodes/"):] in ("", ".", "..")):
                 bad(f"{where}.file {f!r} must be a single component under "
                     "episodes/")
-            if (not isinstance(e["num_steps"], int)
-                    or isinstance(e["num_steps"], bool)
-                    or e["num_steps"] <= 0):
+            if (not isinstance(e["num_steps"], int) or isinstance(e["num_steps"], bool) or e["num_steps"] <= 0):
                 bad(f"{where}.num_steps must be a positive int, got "
                     f"{e['num_steps']!r}")
             for k in ("obs_dim", "action_dim"):
                 v = e[k]
-                if (not isinstance(v, (list, tuple))
-                        or any(not isinstance(d, int) for d in v)):
+                if (not isinstance(v, (list, tuple)) or any(not isinstance(d, int) for d in v)):
                     bad(f"{where}.{k} must be a list of ints, got {v!r}")
-            if not isinstance(e["action_dtype"], str):
-                bad(f"{where}.action_dtype must be a string, got "
-                    f"{e['action_dtype']!r}")
-            if not isinstance(e["created_at"], str):
-                bad(f"{where}.created_at must be a string, got "
-                    f"{e['created_at']!r}")
+            for k in ("action_dtype", "created_at"):
+                if not isinstance(e[k], str):
+                    bad(f"{where}.{k} must be a string, got {e[k]!r}")
 
-    def _validate_identity(self, disk: dict) -> None:
-        sid, gen = disk.get("store_id"), disk.get("generation")
-        if sid != self._store_id or gen != self._generation:
+    def _sync_manifest(self) -> dict:
+        """Refresh the in-memory manifest under the lock, refusing a store
+        replaced underneath this handle. A peer's ordinary append leaves
+        store_id/generation untouched, so it only refreshes the view."""
+        disk = self._read_manifest()
+        if (disk.get("store_id") != self._store_id
+                or disk.get("generation") != self._generation):
             raise StoreIdentityError(
                 f"store {self.demo_root} was replaced while this handle was "
                 f"open (handle store_id={self._store_id} "
-                f"generation={self._generation}, disk store_id={sid} "
-                f"generation={gen}); reopen it to continue")
-
-    def _sync_manifest(self) -> dict:
-        """Refresh the in-memory manifest under the lock, refusing a store that
-        has been replaced underneath this handle.
-
-        A peer's ordinary append leaves store_id/generation untouched, so it
-        only refreshes the view here; it never invalidates this handle.
-        """
-        disk = self._read_manifest()
-        self._validate_identity(disk)
+                f"generation={self._generation}, disk store_id="
+                f"{disk.get('store_id')} generation="
+                f"{disk.get('generation')}); reopen it to continue")
         self.manifest = disk
         return disk
 
@@ -394,29 +333,26 @@ class DemonstrationStore:
 
     @property
     def _tx_root(self) -> Path:
-        """This store's transaction directory (only ever scanned by this
-        store's own recovery - ownership is structural, spec section 4)."""
+        """This store's transaction dir - only scanned by its own recovery
+        (structural isolation, spec 4)."""
         return self._internal / "transactions" / self._key
 
     def _reject_unsafe_paths(self) -> None:
         """Refuse layouts where store files could alias another location
-        (spec section 4: reject unsafe symlink configurations)."""
+        (spec 4: unsafe symlinks)."""
         if self.demo_root.is_symlink():
             raise ValueError(
                 f"store directory {self.demo_root} is a symlink; a store must "
                 "be a real directory so two logical stores cannot overlap")
-        if self.manifest_path.is_symlink():
-            raise DemonstrationIntegrityError(
-                f"manifest {self.manifest_path} is a symlink; store files "
-                "must live inside the store directory")
-        if self.episodes_dir.is_symlink():
-            raise DemonstrationIntegrityError(
-                f"episodes directory {self.episodes_dir} is a symlink; store "
-                "files must live inside the store directory")
+        for path in (self.manifest_path, self.episodes_dir):
+            if path.is_symlink():
+                raise DemonstrationIntegrityError(
+                    f"{path} is a symlink; store files must live inside "
+                    "the store directory")
 
     def _write_journal(self, tx: Path, journal: dict) -> None:
-        """Persist a transaction phase atomically and durably BEFORE the next
-        filesystem mutation, so recovery can always trust the last phase."""
+        """Persist a transaction phase durably BEFORE the next mutation, so
+        recovery can always trust the last phase."""
         _atomic_write_text(tx / "transaction.json", _dump(journal))
         _fsync_dir(tx)
 
@@ -453,11 +389,9 @@ class DemonstrationStore:
     @staticmethod
     def _inspect_store(path: Path) -> tuple[str, dict | None]:
         """``("absent"|"invalid"|"ok", manifest)`` for a store directory.
-
-        "ok" means a readable manifest whose ``episodes`` field is a list -
-        the minimum needed to trust a directory as a store COPY during
-        recovery. Full structural validation happens when the store opens.
-        """
+        "ok" = readable manifest with an ``episodes`` list: the minimum to
+        trust a directory as a store COPY during recovery; full structural
+        validation happens when the store opens."""
         if not path.is_dir():
             return "absent", None
         try:
@@ -470,9 +404,9 @@ class DemonstrationStore:
         return "ok", manifest
 
     def _finish_tx(self, tx: Path) -> None:
-        """Remove a RESOLVED transaction's artifacts. Never uses
-        ignore_errors: a failure surfaces, and the next open re-resolves the
-        same state just as safely (the resolution is idempotent)."""
+        """Remove a RESOLVED transaction's artifacts. Never ignore_errors:
+        a failure surfaces and the next open re-resolves it just as safely
+        (resolution is idempotent)."""
         for name in ("backup", "staging"):
             part = tx / name
             if part.is_dir():
@@ -482,16 +416,11 @@ class DemonstrationStore:
         shutil.rmtree(tx)
 
     def _resolve_transaction(self, tx: Path, journal: dict) -> None:
-        """Decide the fate of one transaction from the journal PLUS the live
-        store's IDENTITY - never from directory existence alone (spec §6).
-
-        - live store carries the successor id  -> finish cleanup
-        - live store carries the old id        -> old store stands; the backup
-          is a pre-move duplicate, drop it with the transaction
-        - live store absent                    -> restore the validated old
-          backup (the last valid copy), discard the uninstalled successor
-        - anything else                        -> fail closed, preserve all
-        """
+        """Decide one transaction's fate from the journal PLUS the live
+        store's IDENTITY - never directory existence alone (spec §6):
+        successor id -> finish cleanup;  old id -> old store stands (drop the
+        pre-move duplicate backup);  absent -> restore the validated backup;
+        anything else -> fail closed, preserving all artifacts."""
         old_id, new_id = journal["old_store_id"], journal["new_store_id"]
         state, live = self._inspect_store(self.demo_root)
         if state == "ok" and live is not None:
@@ -528,10 +457,9 @@ class DemonstrationStore:
             f"old={old_id!r}); artifacts preserved")
 
     def _recover_transactions(self) -> None:
-        """Resolve every overwrite transaction belonging to THIS store
-        (lock held). Transactions live under this store's own ``store_key``
-        directory and each journal re-records that identity, so another
-        store's transactions are never even scanned (spec section 4)."""
+        """Resolve every overwrite transaction of THIS store (lock held);
+        each journal re-records the store identity, so other stores'
+        transactions are never even scanned (spec 4)."""
         tx_root = self._tx_root
         if not tx_root.exists():
             return
@@ -541,9 +469,8 @@ class DemonstrationStore:
                     f"unexpected file {tx} in this store's transaction "
                     "namespace; preserved - inspect it manually")
             if not (tx / "transaction.json").exists():
-                # The journal is persisted BEFORE the live store is touched,
-                # so a transaction without one provably changed nothing:
-                # discard its staging leftovers (spec section 6).
+                # Journal durable before any mutation: no journal -> nothing
+                # changed -> discard the staging leftovers (spec 6).
                 shutil.rmtree(tx)
                 continue
             self._resolve_transaction(tx, self._read_journal(tx))
@@ -555,45 +482,22 @@ class DemonstrationStore:
                 normalize: bool = False) -> None:
         """Explicit OFFLINE migration of a legacy store to protocol v2.
 
-        The legacy writer protocol cannot be fenced by the new lock, so this
-        is deliberately NOT part of opening a store: stop every legacy writer
-        against this store first, then call this once.
-
-        Non-destructive by construction (spec section 8):
-        1. validate the legacy manifest structurally;
-        2. validate EVERY referenced episode (present, loadable, shapes
-           match their metadata) BEFORE writing anything;
-        3. back up the original manifest to ``manifest.json.v1-backup``;
-        4. atomically publish the v2 manifest (identity fields are only ever
-           ADDED, never removed);
-        5. re-read and validate the migrated store before returning.
-
-        Any refusal happens before step 3 and leaves the store untouched.
+        Stop every legacy writer first (the old protocol cannot be fenced by
+        the new lock), then call this once. Non-destructive by construction
+        (spec 8): validate the manifest and EVERY referenced episode before
+        writing anything, back up the original to ``manifest.json.v1-backup``,
+        atomically publish v2 (identity fields only ADDED), then re-read and
+        verify. Any refusal happens before the backup and leaves the store
+        untouched.
         """
         store = cls.__new__(cls)
-        store._validate_demo_name(demo_name)
-        store.root = Path(root)
-        store.demo_name = demo_name
-        store.demo_root = store.root / demo_name
-        store.state_spec = state_spec
-        store.action_spec = action_spec
-        store.episodes_dir = store.demo_root / "episodes"
-        store.manifest_path = store.demo_root / "manifest.json"
-        store.device = device
-        store._key = store._store_key(store.demo_root)
-        store.root.mkdir(parents=True, exist_ok=True)
-        store._internal = store.root / _INTERNAL_DIR
-        (store._internal / "locks").mkdir(parents=True, exist_ok=True)
-        (store._internal / "transactions").mkdir(parents=True, exist_ok=True)
-        store._lock = FileLock(
-            str(store._internal / "locks" / f"{store._key}.lock"))
+        store._setup(root, state_spec, action_spec, demo_name, device)
 
         with store._lock:
             store._reject_unsafe_paths()
             store._recover_transactions()
             if not store.manifest_path.exists():
-                raise DemonstrationIntegrityError(
-                    f"no store at {store.demo_root} to migrate")
+                raise DemonstrationIntegrityError(f"no store at {store.demo_root} to migrate")
             try:
                 manifest = json.loads(store.manifest_path.read_text())
             except ValueError as e:
@@ -607,68 +511,51 @@ class DemonstrationStore:
             if "protocol_version" in manifest:
                 return                      # already v2: idempotent no-op
             store._validate_manifest(manifest)
-            # Validate every episode BEFORE touching anything: a store that
+            # Validate every episode BEFORE touching anything - a store that
             # cannot be fully validated is refused, never partially migrated.
-            entries = {Path(e["file"]).name: e for e in manifest["episodes"]}
-            for name, entry in entries.items():
-                path = store.episodes_dir / name
-                if not path.is_file():
-                    raise DemonstrationIntegrityError(
-                        f"cannot migrate {store.demo_root}: referenced "
-                        f"episode file {name!r} is missing; nothing was "
-                        "modified - repair the store (with legacy writers "
-                        "stopped) before migrating")
-                try:
-                    blob = torch.load(path, map_location="cpu",
-                                      weights_only=True)
-                except Exception as e:
-                    raise DemonstrationIntegrityError(
-                        f"cannot migrate {store.demo_root}: {name!r} is "
-                        f"unreadable ({e}); nothing was modified") from e
-                store._check_blob_matches_entry(blob, entry, path)
+            store.manifest = manifest
+            store._recover_files()
             # All episodes valid: back up the original, then publish v2.
             backup = store.demo_root / "manifest.json.v1-backup"
             if not backup.exists():
                 backup.write_text(store.manifest_path.read_text())
                 _fsync_dir(store.demo_root)
             migrated = dict(manifest)
-            migrated.setdefault("store_id", uuid.uuid4().hex)
-            migrated.setdefault("generation", 0)
-            migrated["protocol_version"] = cls.PROTOCOL_VERSION
-            migrated["next_episode_index"] = len(manifest["episodes"]) + 1
-            migrated.setdefault("normalize", bool(normalize))
-            payload = _dump(migrated)        # prove it serialises first
-            _atomic_write_text(store.manifest_path, payload)
+            migrated.update(store_id=manifest.get("store_id")
+                            or uuid.uuid4().hex,
+                            generation=int(manifest.get("generation", 0)),
+                            protocol_version=cls.PROTOCOL_VERSION,
+                            next_episode_index=len(manifest["episodes"]) + 1,
+                            normalize=bool(manifest.get("normalize",
+                                                        normalize)))
+            _atomic_write_text(store.manifest_path, _dump(migrated))
             _fsync_dir(store.demo_root)
-            # Verify the complete migrated store before it becomes active.
-            verify = store._read_manifest()
-            if (verify.get("protocol_version") != cls.PROTOCOL_VERSION
-                    or verify.get("store_id") != migrated["store_id"]
-                    or verify.get("next_episode_index")
-                    != len(manifest["episodes"]) + 1):
+            # Full re-validation is built into _read_manifest; confirm identity.
+            if store._read_manifest().get("store_id") != migrated["store_id"]:
                 raise DemonstrationIntegrityError(
                     f"post-migration verification of {store.demo_root} "
                     "failed; inspect manifest.json.v1-backup and retry")
 
+    def _fresh_manifest(self, normalize: bool, generation: int = 0) -> dict:
+        """Complete protocol-v2 manifest for a new store/overwrite successor
+        (identity fields are only ever ADDED to existing manifests)."""
+        return {"format_version": self.FORMAT_VERSION,
+                "protocol_version": self.PROTOCOL_VERSION,
+                "created_at": self._now(), "episodes": [],
+                "normalize": bool(normalize), "store_id": uuid.uuid4().hex,
+                "generation": generation, "next_episode_index": 1}
+
     def _replace_store(self, normalize: bool) -> None:
         """Deterministic overwrite as a journaled transaction (spec §6).
-
-        Each boundary persists an explicit phase to the journal BEFORE the
-        next filesystem mutation, so start-up recovery can always decide -
-        from the journal plus the live store's IDENTITY, never from
-        directory existence alone - whether to finish the swap or roll back.
-        On any in-process failure the artifacts are left for that same
-        recovery path (a single, testable decision procedure).
-        """
+        Each boundary persists its phase to the journal BEFORE the next
+        filesystem mutation, so start-up recovery decides - from journal plus
+        live-store IDENTITY, never directory existence - to finish or roll
+        back. On in-process failure the artifacts stay for that same recovery
+        path (one testable decision procedure)."""
         previous = (json.loads(self.manifest_path.read_text())
                     if self.manifest_path.exists() else {})
-        fresh = {"format_version": self.FORMAT_VERSION,
-                 "protocol_version": self.PROTOCOL_VERSION,
-                 "created_at": self._now(), "episodes": [],
-                 "normalize": bool(normalize),
-                 "store_id": uuid.uuid4().hex,
-                 "generation": int(previous.get("generation", 0)) + 1,
-                 "next_episode_index": 1}
+        prev_gen = int(previous.get("generation", 0))
+        fresh = self._fresh_manifest(normalize, prev_gen + 1)
         tx = self._tx_root / uuid.uuid4().hex
         staging = tx / "staging"
         journal = {"transaction_id": tx.name,
@@ -676,12 +563,11 @@ class DemonstrationStore:
                    "store_name": self.demo_name,
                    "old_store_id": previous.get("store_id"),
                    "new_store_id": fresh["store_id"],
-                   "old_generation": int(previous.get("generation", 0)),
+                   "old_generation": prev_gen,
                    "new_generation": fresh["generation"],
                    "phase": "prepared"}
-        # Staging first, then the journal: phase=prepared is durable BEFORE
-        # the live store is touched, so any transaction found without a
-        # journal provably changed nothing and can be discarded.
+        # Journal durable BEFORE the live store is touched: a transaction
+        # found without a journal provably changed nothing -> discard it.
         (staging / "episodes").mkdir(parents=True)
         _fsync_dir(self._tx_root.parent)
         _atomic_write_text(staging / "manifest.json", _dump(fresh))
@@ -696,8 +582,7 @@ class DemonstrationStore:
         state, installed = self._inspect_store(self.demo_root)
         if (state != "ok" or installed is None
                 or installed.get("store_id") != fresh["store_id"]):
-            # Unreachable through this protocol (the install is one atomic
-            # rename); leave everything for recovery to decide.
+            # Unreachable (one atomic rename); leave everything for recovery.
             raise StoreRecoveryError(
                 f"overwrite of {self.demo_root} installed an unexpected "
                 f"store (state={state}); transaction {tx} preserved")
@@ -713,34 +598,22 @@ class DemonstrationStore:
 
     def _open_or_create(self, normalize: bool) -> None:
         if self.manifest_path.exists():
-            # _read_manifest gates legacy stores (LegacyMigrationRequiredError)
-            # and fully validates v2 manifests - no implicit adoption.
+            # gates legacy stores + fully validates v2 (no implicit adoption)
             manifest = self._read_manifest()
-            # legacy manifests (pre-normalize) carry no key; keep the recorded
-            # value rather than the argument so re-opening never rewrites it.
+            # keep the RECORDED normalize, never the constructor's value
             manifest.setdefault("normalize", normalize)
-            self._store_id = manifest["store_id"]
-            self._generation = manifest["generation"]
         else:
-            manifest = {"format_version": self.FORMAT_VERSION,
-                        "protocol_version": self.PROTOCOL_VERSION,
-                        "created_at": self._now(), "episodes": [],
-                        "normalize": bool(normalize),
-                        "store_id": uuid.uuid4().hex, "generation": 0,
-                        "next_episode_index": 1}
+            manifest = self._fresh_manifest(normalize)
             _atomic_write_text(self.manifest_path, _dump(manifest))
-            self._store_id = manifest["store_id"]
-            self._generation = manifest["generation"]
+        self._store_id = manifest["store_id"]
+        self._generation = manifest["generation"]
         self.manifest = manifest
         self._recover_files()
 
     def _recover_files(self) -> None:
-        """Reconcile the episodes directory with the manifest (lock held).
-
-        The manifest is authoritative: files it does not reference are leftovers
-        from an interrupted append and are deleted (never promoted), while a
-        file it does reference but that is absent is corruption and raises.
-        """
+        """Reconcile the episodes directory with the manifest (lock held):
+        unreferenced files are interrupted-append leftovers and are deleted
+        (never promoted); a missing referenced file is corruption and raises."""
         self.episodes_dir.mkdir(parents=True, exist_ok=True)
         referenced = {Path(e["file"]).name for e in self.manifest["episodes"]}
         missing = sorted(n for n in referenced
@@ -762,30 +635,12 @@ class DemonstrationStore:
                 entry.unlink()                      # half-written manifest
 
     def _save_episode(self, path: Path, blob: dict[str, Tensor]) -> None:
-        fd, tmp = tempfile.mkstemp(dir=self.episodes_dir,
-                                   prefix=f".{path.name}.",
-                                   suffix=_TMP_SUFFIX)
-        os.close(fd)
-        tmp_path = Path(tmp)
-        try:
-            with open(tmp_path, "wb") as fh:
-                torch.save(blob, fh)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp_path, path)
-        except BaseException:
-            tmp_path.unlink(missing_ok=True)
-            raise
-
-    # -- public API ---------------------------------------------------------
+        _atomic_write(path, lambda fh: torch.save(blob, fh))
 
     def _default_done(self, t: int) -> Tensor:
-        """Placeholder ending for an episode with no caller-supplied ``done_type``.
-
-        The final step is marked TERMINATED (1). A caller that knows the
-        episode was cut by a step limit MUST pass ``done_type`` explicitly
-        with TRUNCATED (2) — this default cannot tell the two apart.
-        """
+        """Placeholder ending when the caller passes no ``done_type``: the
+        final step is TERMINATED (1). A step-limit cut MUST pass TRUNCATED
+        (2) explicitly - this default cannot tell the two apart."""
         dt = torch.full((t,), STEP, dtype=torch.uint8)
         dt[-1] = TERMINATED
         return dt
@@ -804,8 +659,9 @@ class DemonstrationStore:
         if t <= 0:
             raise ValueError("An episode must contain at least one step")
         if obs.ndim < 2 or tuple(obs.shape[1:]) != self.state_spec.shape:
-            raise ValueError(f"Expected observations with shape (T, self.state_spec.shape), "
-                             f"got {tuple(obs.shape)}")
+            raise ValueError(
+                f"Expected observations with shape (T, {self.state_spec.shape}), "
+                f"got {tuple(obs.shape)}")
         if act.shape[0] != t:
             raise ValueError(f"Observation/action length mismatch: {t} != {act.shape[0]}")
         if self.action_spec.kind == "discrete":
@@ -828,17 +684,12 @@ class DemonstrationStore:
 
     def _resolve_append_commit(self, candidate: dict, entry: dict,
                                path: Path, exc: BaseException) -> None:
-        """Resolve an exception raised while publishing the manifest (lock
-        held). An exception does NOT mean the publish failed: the atomic
-        rename may already have committed (spec section 5).
-
-        - manifest valid, references this episode, file present -> COMMITTED:
-          adopt the disk state in memory and let the append succeed (a
-          process-level interrupt is still re-raised, after the sync).
-        - manifest valid and definitely does NOT reference it -> the episode
-          was never published: delete it and re-raise the original error.
-        - anything else -> CommitOutcomeUnknownError, preserving everything.
-        """
+        """Resolve an exception from publishing the manifest (lock held):
+        the atomic rename may already have COMMITTED (spec 5).
+        committed+referenced+file present -> adopt disk state and succeed
+        (only KeyboardInterrupt/SystemExit/GeneratorExit re-raised);
+        definitely not referenced -> delete the episode file and re-raise;
+        anything else -> CommitOutcomeUnknownError, preserving everything."""
         try:
             disk = json.loads(self.manifest_path.read_text())
         except (OSError, ValueError) as e:
@@ -864,14 +715,14 @@ class DemonstrationStore:
                     f"manifest references {entry['episode_id']} but {path} "
                     "is missing; artifacts preserved - manual inspection "
                     "required") from exc
-            # COMMITTED: the episode is durable and referenced - never delete
-            # it; only a process-level interrupt is re-raised.
+            # COMMITTED: durable + referenced - never delete; only a process
+            # interrupt (KI/SystemExit/GeneratorExit) is re-raised.
             self.manifest = disk
             if isinstance(exc, (KeyboardInterrupt, SystemExit, GeneratorExit)):
                 raise
             return
-        # Valid manifest that definitely does not reference the episode:
-        # the publish did not happen - clean up the unpublished file.
+        # Valid manifest that definitely does not reference it: the publish
+        # did not happen - clean up the unpublished file.
         path.unlink(missing_ok=True)
         raise exc
 
@@ -887,23 +738,19 @@ class DemonstrationStore:
         of writing a duplicate episode.
         """
         with self._lock:
-            # 1-3. exclusive lock; latest manifest from disk, validated
-            # against this handle's identity.
+            # 1-3: locked; latest manifest from disk, identity-validated.
             disk = self._sync_manifest()
-            # Idempotent retry: a caller that survived
-            # CommitOutcomeUnknownError can re-submit with the same key.
+            # Idempotent retry after CommitOutcomeUnknownError.
             if idempotency_key is not None:
                 for e in disk["episodes"]:
                     if e.get("idempotency_key") == idempotency_key:
                         return e["episode_id"]
-            # 4. drop anything an interrupted earlier append left behind.
-            self._recover_files()
-            # 5. validate tensors and metadata (no shared state touched yet).
+            self._recover_files()             # 4: drop interrupted leftovers
+            # 5: validate tensors/metadata before any shared state is touched.
             obs, act, dt, meta = self._validate_episode(observation, actions,
                                                         done_type, metadata)
-            # 6. allocate from the monotonic index stored in the manifest
-            # (never an unlocked len() guess) and build a candidate manifest
-            # without mutating live memory.
+            # 6: allocate the monotonic index from the manifest (never an
+            # unlocked len() guess); build the candidate without mutating memory.
             idx = int(disk.get("next_episode_index",
                                len(disk["episodes"]) + 1))
             entry = {"episode_id": f"episode_{idx:06d}",
@@ -919,27 +766,23 @@ class DemonstrationStore:
             candidate = dict(disk)
             candidate["episodes"] = [*disk["episodes"], entry]
             candidate["next_episode_index"] = idx + 1
-            # 7. prove it serialises before a single episode byte hits disk.
-            payload = _dump(candidate)
-            # 8-11. publish the episode atomically.
+            payload = _dump(candidate)        # 7: prove it serialises first
+            # 8-12: publish the episode atomically, then make it durable.
             path = self.episodes_dir / Path(entry["file"]).name
             self._save_episode(path, {"observations": obs, "actions": act,
                                       "done_type": dt})
-            # 12. make the published file durable in its directory.
             _fsync_dir(self.episodes_dir)
-            # 13-16. publish the manifest atomically + sync its directory.
-            # A failure here is AMBIGUOUS (the rename may have completed), so
-            # it is resolved explicitly - never a blind rollback (spec §5).
+            # 13-16: publish the manifest + sync its directory. A failure is
+            # AMBIGUOUS (the rename may have completed), so it is resolved
+            # explicitly - never a blind rollback (spec §5).
             try:
                 _atomic_write_text(self.manifest_path, payload)
                 _fsync_dir(self.demo_root)
             except BaseException as exc:
                 self._resolve_append_commit(candidate, entry, path, exc)
                 return entry["episode_id"]   # committed: the append succeeded
-            # 17. only now does live memory see the new episode.
-            self.manifest = candidate
-            # 18. lock released by the with-block.
-            return entry["episode_id"]
+            self.manifest = candidate         # 17: memory sees it only now
+            return entry["episode_id"]        # 18: lock released by with-block
 
     def list_episodes(self, source: str | None = None,
                       dagger_round: int | None = None) -> list[str]:
@@ -973,13 +816,12 @@ class DemonstrationStore:
                             done_type = blob["done_type"],
                             metadata = {k: v for k, v in e.items()
                                         if k not in _INTERNAL_KEYS})
-        raise KeyError(f"{episode_id} not in {self.root}"
-                       f"{len(disk['episodes'])} episodes")
+        raise KeyError(f"{episode_id} not in {self.root} "
+                       f"({len(disk['episodes'])} episodes)")
 
     @staticmethod
     def _check_blob_matches_entry(blob: Any, e: dict, path: Path) -> None:
-        """Loaded tensors must agree with the manifest record (spec §12:
-        consistency between metadata and loaded tensor shapes)."""
+        """Loaded tensors must agree with their manifest record (spec §12)."""
         def bad(reason: str) -> None:
             raise DemonstrationIntegrityError(
                 f"episode file {path} disagrees with its manifest entry "
@@ -1034,7 +876,6 @@ class DemonstrationDataset(Dataset):
     def __init__(self, store: DemonstrationStore, episode_ids: list[str],
                  *, normalize: bool = False):
         """``normalize`` must describe how the AGENT will consume these states.
-
         A mismatch is a silent-wrong-answer bug: BC would fit to a different
         input scale than the one the expert acted on and still report a
         plausible loss, so we fail loudly instead

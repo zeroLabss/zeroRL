@@ -433,7 +433,7 @@ def _collect(env: Any, store: DemonstrationStore, *, agents: tuple[BaseAgent, ..
             s, _ = e.reset(seed=None if seed is None else seed + ep)  # type:ignore
             states, labels, done_types = [], [], []
             for _ in range(max_steps):
-                obs_raw = torch.as_tensor(s, dtype=dtype).squeeze(0).clone()
+                obs_raw = torch.as_tensor(s, dtype=dtype).clone()
                 proc = processing_state(obs_raw, normalizer, update=False, device=device)
                 with torch.inference_mode():
                     a_exec = execute(proc)

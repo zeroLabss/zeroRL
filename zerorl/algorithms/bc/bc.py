@@ -14,7 +14,9 @@ def bc_loss(agent: BaseAgent, params: dict, buffers: dict, data: dict) -> dict[s
     states = data["states"]
     actions = data["actions"]
     output = torch.func.functional_call(agent, (params, buffers), (states, ))
-    dist = agent.build_distribution(output[0])
+    if isinstance(output, tuple):
+        raise TypeError("The foward function must be an int")
+    dist = agent.build_distribution(output)
     log_prob = dist.log_prob(actions)
     if log_prob.ndim > 1: log_prob = log_prob.sum(dim=-1)
     return {"loss": -log_prob.mean()}
@@ -29,6 +31,7 @@ def bc_func(agent: BaseAgent, optimizer: Optimizer, algo_config: AlgoConfig,
     params, buffers = get_buffer_params_model(agent)
     is_debug = getattr(algo_config, "_debug_mode", False)
     final_metrics: dict[str, Tensor] = {}
+    device = next(agent.parameters()).device
 
     @fast_compile(debug=is_debug, mode="reduce-overhead")
     def bc_backward(agent, params: dict, buffers: dict, data: dict) -> dict[str, Tensor]:
@@ -40,9 +43,14 @@ def bc_func(agent: BaseAgent, optimizer: Optimizer, algo_config: AlgoConfig,
         # algo_config.epochs is the ONLY epoch source (same convention as PPO).
         # Each epoch is one full pass over the DataLoader; shuffle=True re-shuffles
         # per pass, so repeated epochs see a different batch order.
+
         history: list[dict[str, Tensor]] = []
         for _ in range(algo_config.epochs):
             for batch in dataset:
+                batch = {key: value.to(device, non_blocking=True)
+                         if isinstance(value, Tensor)
+                         else value
+                         for key, value in batch.items()}
                 optimizer.zero_grad(set_to_none=True)
                 torch.compiler.cudagraph_mark_step_begin()
                 global_loss: dict[str, Tensor] = bc_backward(agent, params, buffers, batch)

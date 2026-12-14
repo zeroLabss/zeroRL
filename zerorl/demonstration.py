@@ -196,7 +196,7 @@ class DemonstrationDataset(Dataset):
 
         A mismatch is a silent-wrong-answer bug: BC would fit to a different
         input scale than the one the expert acted on and still report a
-        plausible loss, so we fail loudly instead.
+        plausible loss, so we fail loudly instead
         """
         if not episode_ids: raise ValueError("DemonstrationDataset: no episodes selected")
         stored = bool(store.manifest.get("normalize", False))

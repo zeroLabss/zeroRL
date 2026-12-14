@@ -16,7 +16,8 @@ rather than reading them absolute. BC success means student ~= expert.
 """
 
 import copy
-import shutil
+import time
+import uuid
 import torch
 from torch.utils.data import DataLoader
 from zerorl.algorithms.bc.bc import bc_func
@@ -65,11 +66,14 @@ probe = vectorize_env(ENV, num_envs=1)
 obs_dim, act_dim, obs_n, act_n, is_discrete = get_obs_act(probe)
 probe.close()
 
-# The store APPENDS across runs (episode ids are len(manifest)+1), so start
-# clean or a re-run silently trains BC on stale + fresh demos.
-shutil.rmtree(DEMO_ROOT, ignore_errors=True)
+# The store APPENDS within a run (episode ids are len(manifest)+1), and a
+# shared root would silently train BC on stale episodes from an earlier run.
+# Give every execution its own directory instead of deleting the shared root:
+# runs then never mix, and an interrupted run stays inspectable.
+RUN_ID = f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}"
+DEMO_RUN_ROOT = f"{DEMO_ROOT}/{RUN_ID}"
 store = DemonstrationStore(
-    DEMO_ROOT,
+    DEMO_RUN_ROOT,
     TensorSpec(obs_dim, torch.float32),
     ActionSpec("continuous", act_dim),
     demo_name="pusher_expert",

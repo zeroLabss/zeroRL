@@ -372,13 +372,13 @@ def _check_store_scale(store: DemonstrationStore, normalizer: NormMeanStd | None
     loss, so fail loudly instead.
     """
     uses_norm = normalizer is not None
-    if bool(store.manifest.get("normalize", False)) != uses_norm:
+    stored = store.normalize          # locked manifest read
+    if bool(stored) != uses_norm:
         raise ValueError(
             f"store {store.root} declares normalize="
-            f"{store.manifest.get('normalize')} but this call passed "
+            f"{stored} but this call passed "
             f"normalizer={'set' if uses_norm else 'None'}; mixing scales in "
             "one store would make BC train on inputs the expert never saw.")
-
 
 def _make_env_fn(env: Any) -> Callable[[], Any]:
     """Zero-arg factory for SyncVectorEnv from a str / class / callable / instance."""
@@ -391,7 +391,6 @@ def _make_env_fn(env: Any) -> Callable[[], Any]:
             return env()
         return copy.deepcopy(env)
     return _init
-
 
 def _collect(env: Any, store: DemonstrationStore, *, agents: tuple[BaseAgent, ...],
              execute: Callable[[Tensor], Tensor],
@@ -460,7 +459,6 @@ def _collect(env: Any, store: DemonstrationStore, *, agents: tuple[BaseAgent, ..
         for a, was in zip(agents, modes):
             if was: a.train()
 
-
 def collect_expert_demos(env: Any, agent: BaseAgent, store: DemonstrationStore, *,
                          device: torch.device = torch.device("cpu"),
                          source: str, seed: int | None = None,
@@ -484,7 +482,6 @@ def collect_expert_demos(env: Any, agent: BaseAgent, store: DemonstrationStore, 
              metadata_for=lambda ep: {"source": source,
                                       "seed": None if seed is None else seed + ep,
                                       "executed_by": "expert"})
-
 
 def collect_dagger_round(env: Any, learner: BaseAgent, expert: BaseAgent,
                          store: DemonstrationStore, *, device: torch.device,
@@ -511,7 +508,6 @@ def collect_dagger_round(env: Any, learner: BaseAgent, expert: BaseAgent,
              metadata_for=lambda ep: {"source": "dagger", "dagger_round": dagger_round,
                                       "seed": None if seed is None else seed + ep,
                                       "executed_by": "learner"})
-
 
 def get_obs_act(env: SyncVectorEnv) -> Any:
     """Extract observation and action spaces from a vectorized environment.

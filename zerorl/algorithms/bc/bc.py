@@ -14,9 +14,8 @@ def bc_loss(agent: BaseAgent, params: dict, buffers: dict, data: dict) -> dict[s
     states = data["states"]
     actions = data["actions"]
     output = torch.func.functional_call(agent, (params, buffers), (states, ))
-    if isinstance(output, tuple):
-        raise TypeError("The foward function must be an int")
-    dist = agent.build_distribution(output)
+    logits = output[0] if isinstance(output, tuple) else output
+    dist = agent.build_distribution(logits)
     log_prob = dist.log_prob(actions)
     if log_prob.ndim > 1: log_prob = log_prob.sum(dim=-1)
     return {"loss": -log_prob.mean()}

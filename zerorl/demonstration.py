@@ -188,7 +188,9 @@ class DemonstrationStore:
         else:
             if not self.demo_root.is_dir() or not self.manifest_path.is_file():
                 raise DemonstrationIntegrityError(
-                    f"Existing store {self.demo_root} has no manifest; refusing to initialize over it"
+                    f"Existing store {self.demo_root} has no manifest; refusing to "
+                    f"initialize over it (possible interrupted initialization; "
+                    f"remove only if it holds no data)"
                 )
             manifest = self._read_manifest()
             changed = False
@@ -197,6 +199,8 @@ class DemonstrationStore:
                 manifest["store_id"], changed = uuid.uuid4().hex, True
             if "next_episode_index" not in manifest:
                 manifest["next_episode_index"], changed = self._next_index(manifest), True
+            # First opener declares the observation scale; it is adopted here
+            # and enforced later by dataset creation, not at open time.
             if "normalize" not in manifest:
                 manifest["normalize"], changed = normalize, True
             # Existing manifests did not record the full specs. Validate their

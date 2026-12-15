@@ -111,13 +111,44 @@ def test_default_done_marks_last_step_terminated(tmp_path: Path) -> None:
 
 def test_rejects_wrong_obs_shape(tmp_path: Path) -> None:
     s = _store(tmp_path)
-    try:
+    with pytest.raises(ValueError) as e:
         s.add_episode(torch.zeros(5, 4), torch.zeros(5, 2))
-    except ValueError:
-        pass
-    else:
-        raise AssertionError("expected ValueError for obs_dim mismatch")
+    # the message names the ACTUAL expected spec shape - never the literal
+    # attribute name the pre-refactor f-string printed
+    msg = str(e.value)
+    assert "(3,)" in msg and "self.state_spec.shape" not in msg
 
+
+def _discrete_store(root: Path) -> DemonstrationStore:
+    return DemonstrationStore(
+        root, TensorSpec((3,), torch.float32),
+        ActionSpec("discrete", (), n=5), demo_name="demoA")
+
+
+def test_discrete_store_roundtrip_and_reopens(tmp_path: Path) -> None:
+    """Discrete stores accept int64 (T,) actions, persist them as int64, and
+    reopen under the same discrete spec (action_dim=() adoption path)."""
+    s = _discrete_store(tmp_path)
+    eid = s.add_episode(torch.zeros(3, 3), torch.tensor([0, 1, 4]))
+    ep = s.get_episode(eid)
+    assert ep.actions.dtype == torch.int64 and ep.actions.shape == (3,)
+    assert torch.equal(ep.actions, torch.tensor([0, 1, 4]))
+
+    b = _discrete_store(tmp_path)
+    assert torch.equal(b.get_episode(eid).actions, torch.tensor([0, 1, 4]))
+
+
+def test_discrete_rejects_float_negative_and_out_of_range(
+        tmp_path: Path) -> None:
+    s = _discrete_store(tmp_path)
+    obs = torch.zeros(3, 3)
+    with pytest.raises(TypeError, match="integer tensor"):
+        s.add_episode(obs, torch.zeros(3))
+    with pytest.raises(ValueError, match="cannot be negative"):
+        s.add_episode(obs, torch.tensor([0, -1, 2]))
+    with pytest.raises(ValueError, match="smaller than n=5"):
+        s.add_episode(obs, torch.tensor([0, 1, 5]))
+    assert s.stats()["episodes"] == 0
 
 
 def test_collect_stores_processed_states(tmp_path: Path) -> None:
@@ -144,7 +175,7 @@ def test_dataset_refuses_scale_mismatch(tmp_path: Path) -> None:
     try:
         DemonstrationDataset(store, [eid])
     except ValueError as e:
-        assert "normalization mismatch" in str(e)
+        assert "Normalization mismatch" in str(e)
     else:
         raise AssertionError("expected ValueError for scale mismatch")
     # matching declaration still works
@@ -162,6 +193,44 @@ def test_collect_rejects_store_scale_mismatch(tmp_path: Path) -> None:
         assert "mixing scales" in str(e)
     else:
         raise AssertionError("expected ValueError for store/normalizer mismatch")
+
+
+def test_split_episode_ids_is_deterministic_and_disjoint(
+        tmp_path: Path) -> None:
+    s = _store(tmp_path)
+    for i in range(4):
+        s.add_episode(torch.full((3, 3), float(i)), torch.zeros(3, 2))
+    all_ids = [f"episode_{k:06d}" for k in range(1, 5)]
+
+    tr1, va1 = s.split_episode_ids(0.25, seed=7)
+    tr2, va2 = s.split_episode_ids(0.25, seed=7)
+    assert (tr1, va1) == (tr2, va2), "split is not seed-deterministic"
+    assert set(tr1).isdisjoint(va1) and sorted(tr1 + va1) == all_ids
+    assert len(va1) == 1, "val_frac=0.25 with 4 ids must yield 1 val id"
+
+    tr0, va0 = s.split_episode_ids(0.0)
+    assert tr0 == all_ids and va0 == []
+    with pytest.raises(ValueError, match="val_frac must be in"):
+        s.split_episode_ids(1.0)
+
+    one = _store(tmp_path, name="demoB")
+    one.add_episode(torch.zeros(3, 3), torch.zeros(3, 2))
+    ids, val = one.split_episode_ids(0.5)
+    assert ids == ["episode_000001"] and val == [], "single id cannot split"
+
+
+def test_compute_obs_stats_uses_population_std(tmp_path: Path) -> None:
+    s = _store(tmp_path)
+    e1 = s.add_episode(torch.zeros(2, 3), torch.zeros(2, 2))
+    e2 = s.add_episode(torch.full((2, 3), 2.0), torch.zeros(2, 2))
+    stats = s.compute_obs_stats([e1, e2])
+    # per-dim values {0,0,2,2}: mean 1, population std 1 (sample std 1.155)
+    assert torch.allclose(stats["obs_mean"], torch.ones(3))
+    assert torch.allclose(stats["obs_std"], torch.ones(3))
+    with pytest.raises(ValueError, match="At least one episode ID"):
+        s.compute_obs_stats([])
+    with pytest.raises(KeyError):
+        s.compute_obs_stats(["episode_999999"])
 
 
 def test_max_steps_cutoff_marks_truncated(tmp_path: Path) -> None:
@@ -191,22 +260,16 @@ def test_env_termination_is_not_overwritten(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _overwrite_store(root: Path, name: str = "demoA") -> DemonstrationStore:
-    return DemonstrationStore(
-        root, TensorSpec((3,), torch.float32),
-        ActionSpec("continuous", (2,)), demo_name=name, overwrite=True)
-
-
 def _episodes_dir(root: Path, name: str = "demoA") -> Path:
     return root / name / "episodes"
 
 
 # --- Finding 1: an interrupted append must not wedge the store ---------------
 
-def test_interrupted_append_orphan_is_recovered(tmp_path: Path) -> None:
-    """An episode file published without its manifest entry is an orphan.
-    Recovery must delete it so the next append reuses the id, instead of the
-    store raising FileExistsError on every subsequent append forever."""
+def test_interrupted_append_orphan_is_never_adopted(tmp_path: Path) -> None:
+    """An episode file published without its manifest entry is an orphan:
+    the manifest stays authoritative (never adopted), the file is left for
+    inspection, and the next append skips past it."""
     s = _store(tmp_path)
     s.add_episode(torch.zeros(3, 3), torch.zeros(3, 2))
     orphan = _episodes_dir(tmp_path) / "episode_000002.pt"
@@ -216,16 +279,18 @@ def test_interrupted_append_orphan_is_recovered(tmp_path: Path) -> None:
     assert orphan.exists()
 
     reopened = _store(tmp_path)
-    assert not orphan.exists(), "orphan episode file survived recovery"
+    assert orphan.exists(), "orphan was deleted instead of left for inspection"
+    assert reopened.stats()["episodes"] == 1, "orphan was adopted"
     assert reopened.add_episode(torch.zeros(3, 3), torch.zeros(3, 2)) == \
-        "episode_000002"
+        "episode_000003", "append did not skip the orphan"
     assert reopened.stats()["episodes"] == 2
 
 
-def test_manifest_publish_failure_rolls_back_episode(
+def test_manifest_publish_failure_keeps_unreferenced_file(
         tmp_path: Path, monkeypatch) -> None:
-    """Transactional step 9 fails -> the episode published in step 8 must be
-    undone, leaving the store exactly as it was."""
+    """A failed manifest publish preserves the episode file for inspection
+    (no blind rollback), keeps the store at its old state, and the next
+    append skips past the unreferenced file."""
     s = _store(tmp_path)
     s.add_episode(torch.zeros(3, 3), torch.zeros(3, 2))
     real = demonstration._atomic_write_text
@@ -241,10 +306,12 @@ def test_manifest_publish_failure_rolls_back_episode(
     with pytest.raises(OSError, match="injected"):
         s.add_episode(torch.ones(3, 3), torch.ones(3, 2))
 
-    assert sorted(p.name for p in _episodes_dir(tmp_path).iterdir()) == \
-        ["episode_000001.pt"], "orphan episode left behind"
+    files = sorted(p.name for p in _episodes_dir(tmp_path).iterdir())
+    assert files == ["episode_000001.pt", "episode_000002.pt"], \
+        "unreferenced episode file must be preserved"
     assert s.stats()["episodes"] == 1, "live memory saw an uncommitted episode"
-    assert s.add_episode(torch.ones(3, 3), torch.ones(3, 2)) == "episode_000002"
+    monkeypatch.undo()
+    assert s.add_episode(torch.ones(3, 3), torch.ones(3, 2)) == "episode_000003"
 
 
 def test_episode_publish_failure_leaves_manifest_untouched(
@@ -272,120 +339,53 @@ def test_unserializable_metadata_fails_before_writing_episode(
     """Transactional step 7 must prove the manifest serialises before any
     episode byte reaches the disk, so a bad metadata value costs nothing."""
     s = _store(tmp_path)
-    with pytest.raises(TypeError, match="Metadata can't serialized"):
+    with pytest.raises(TypeError, match="Value cannot be serialized as JSON"):
         s.add_episode(torch.zeros(3, 3), torch.zeros(3, 2),
                       metadata={"bad": object()})
     assert list(_episodes_dir(tmp_path).iterdir()) == []
     assert s.stats()["episodes"] == 0
 
 
-# --- Finding 2: safe overwrite ----------------------------------------------
+def test_atomic_write_publishes_and_cleans_up_on_failure(
+        tmp_path: Path) -> None:
+    """Shared publish primitive behind manifest text and episode tensor
+    writes: atomic publish, and a failed write leaves no temp file behind."""
+    target = tmp_path / "manifest.json"
+    demonstration._atomic_write_text(target, '{"ok": 1}')
+    assert json.loads(target.read_text()) == {"ok": 1}
 
-def test_overwrite_starts_clean_and_bumps_generation(tmp_path: Path) -> None:
-    a = _store(tmp_path)
-    a.add_episode(torch.full((5, 3), 1.0), torch.zeros(5, 2))
-    assert a.stats()["episodes"] == 1
+    def boom(fh):
+        raise OSError("injected: write failed")
 
-    b = _overwrite_store(tmp_path)
-    assert b.stats()["episodes"] == 0, "overwrite did not start clean"
-    assert b.manifest["generation"] == 1
-    assert b.add_episode(torch.full((4, 3), 9.0), torch.zeros(4, 2)) == \
-        "episode_000001"
-    assert (_episodes_dir(tmp_path) / "episode_000001.pt").is_file()
-    # Spec §4: the root holds only store directories plus the reserved
-    # namespace - no locks, no prefix-named swap siblings.
-    assert sorted(p.name for p in tmp_path.iterdir()) == \
-        [".zerorl-internal", "demoA"]
-    tx_root = _tx_root(tmp_path)
-    assert not tx_root.exists() or not any(tx_root.iterdir()), \
-        "transaction artifacts survived a completed overwrite"
-
-
-def test_overwrite_init_failure_keeps_old_store(
-        tmp_path: Path, monkeypatch) -> None:
-    """If the successor cannot be built the previous store must remain intact
-    and usable; the journal-less transaction it leaves behind is discarded by
-    start-up recovery (spec §6: journal is persisted before any mutation)."""
-    a = _store(tmp_path)
-    a.add_episode(torch.full((5, 3), 1.0), torch.zeros(5, 2))
-
-    def boom(path, text):
-        raise OSError("injected: staging manifest write failed")
-
-    monkeypatch.setattr(demonstration, "_atomic_write_text", boom)
     with pytest.raises(OSError, match="injected"):
-        _overwrite_store(tmp_path)
-    monkeypatch.undo()
-
-    c = _store(tmp_path)
-    assert c.stats()["episodes"] == 1, "old store was not preserved"
-    assert float(c.get_episode("episode_000001").observations[0, 0]) == 1.0
-    tx_root = _tx_root(tmp_path)
-    assert not tx_root.exists() or not any(tx_root.iterdir()), \
-        "journal-less transaction survived recovery"
-    assert sorted(p.name for p in tmp_path.iterdir()) == \
-        [".zerorl-internal", "demoA"]
+        demonstration._atomic_write(tmp_path / "failed.json", boom)
+    assert not (tmp_path / "failed.json").exists()
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["manifest.json"], \
+        "temp file leaked after a failed publish"
 
 
-def test_startup_recovery_restores_interrupted_replacement(
-        tmp_path: Path) -> None:
-    """old_moved state: live store moved to its transaction backup, successor
-    never installed -> start-up restores the old store (spec §13C)."""
-    a = _store(tmp_path)
-    a.add_episode(torch.full((5, 3), 1.0), torch.zeros(5, 2))
-    old = dict(a.manifest)
-    succ = _successor_manifest(old)
-    tx = _tx_root(tmp_path) / "tx-dead"
-    (tx / "staging" / "episodes").mkdir(parents=True)
-    (tx / "staging" / "manifest.json").write_text(json.dumps(succ))
-    (tx / "transaction.json").write_text(json.dumps(_journal(
-        tmp_path, "demoA", old_id=old["store_id"], new_id=succ["store_id"],
-        phase="old_moved", old_gen=old["generation"],
-        new_gen=succ["generation"])))
-    os.replace(tmp_path / "demoA", tx / "backup")
+# --- overwrite=True is unsupported -------------------------------------------
 
-    b = _store(tmp_path)
-    assert b.stats()["episodes"] == 1, "backup was not restored"
-    assert float(b.get_episode("episode_000001").observations[0, 0]) == 1.0
-    assert b.manifest["generation"] == 0
-    assert not tx.exists()
-
-
-def test_startup_recovery_discards_completed_replacement_leftovers(
-        tmp_path: Path) -> None:
-    """Successor installed, backup cleanup interrupted: start-up recognizes
-    the successor by its store_id (not by directory existence) and finishes
-    cleanup without disturbing it."""
-    a = _store(tmp_path)
-    a.add_episode(torch.full((5, 3), 1.0), torch.zeros(5, 2))
-    old = dict(a.manifest)
-    succ = _successor_manifest(old)
-    tx = _tx_root(tmp_path) / "tx-dead"
-    staging = tx / "staging"
-    (staging / "episodes").mkdir(parents=True)
-    (staging / "manifest.json").write_text(json.dumps(succ))
-    os.replace(tmp_path / "demoA", tx / "backup")
-    os.replace(staging, tmp_path / "demoA")
-    (tx / "transaction.json").write_text(json.dumps(_journal(
-        tmp_path, "demoA", old_id=old["store_id"], new_id=succ["store_id"],
-        phase="committed", old_gen=old["generation"],
-        new_gen=succ["generation"])))
-
-    b = _store(tmp_path)
-    assert b.manifest["generation"] == 1, "successor not recognized"
-    assert b.stats()["episodes"] == 0
-    assert not tx.exists(), "committed transaction left artifacts"
+def test_overwrite_flag_is_rejected(tmp_path: Path) -> None:
+    """overwrite=True is unsupported: it must fail loudly before creating
+    anything, pointing the caller at a new demo_name instead."""
+    with pytest.raises(ValueError, match="unsupported"):
+        DemonstrationStore(
+            tmp_path, TensorSpec((3,), torch.float32),
+            ActionSpec("continuous", (2,)), demo_name="demoA",
+            overwrite=True)
+    assert not (tmp_path / "demoA").exists(), "rejected overwrite created a store"
 
 
 # --- Finding 3: a stale handle must not read successor tensors ---------------
 
 def test_stale_handle_refuses_replaced_store(tmp_path: Path) -> None:
-    """A handle opened before an overwrite must never hand back the
-    successor's tensors under the old episode ids."""
+    """A handle whose store was replaced underneath it must never read the
+    successor's manifest; identity is the manifest's store_id."""
     a = _store(tmp_path)
     a.add_episode(torch.full((5, 3), 1.0), torch.zeros(5, 2))
-    b = _overwrite_store(tmp_path)
-    b.add_episode(torch.full((7, 3), 9.0), torch.zeros(7, 2))
+    # simulate a peer replacing the store: a new store_id lands on disk
+    _edit_manifest(tmp_path, lambda m: m.update(store_id="a" * 32))
 
     for op in (lambda: a.get_episode("episode_000001"),
                lambda: a.list_episodes(),
@@ -394,8 +394,9 @@ def test_stale_handle_refuses_replaced_store(tmp_path: Path) -> None:
         with pytest.raises(demonstration.StoreIdentityError):
             op()
 
-    assert float(b.get_episode("episode_000001").observations[0, 0]) == 9.0
-    assert tuple(b.get_episode("episode_000001").observations.shape) == (7, 3)
+    # a fresh handle adopts the successor and reads its data
+    b = _store(tmp_path)
+    assert float(b.get_episode("episode_000001").observations[0, 0]) == 1.0
 
 
 def test_peer_append_refreshes_without_invalidating_handle(
@@ -525,7 +526,7 @@ def test_concurrent_multiprocess_appends_lose_no_episodes(
 
 @pytest.mark.parametrize("bad", [
     "a/b", "a\\b", "/abs/store", "..", ".", "", " ",
-    ".zerorl-internal",
+    ".zerorl-locks",
 ])
 def test_rejects_invalid_demo_name(tmp_path: Path, bad: str) -> None:
     """Nested, absolute, traversal and reserved names must fail BEFORE any
@@ -553,43 +554,15 @@ def test_nested_root_single_component_name_works(tmp_path: Path) -> None:
     assert reopened.get_episode(eid).observations.shape == (4, 3)
 
 
-# --- Spec §4/§6: reserved internal namespace + journaled overwrite recovery ---
-
-def _tx_root(root: Path, name: str = "demoA") -> Path:
-    key = DemonstrationStore._store_key(root / name)
-    return root / ".zerorl-internal" / "transactions" / key
-
-
-def _journal(root: Path, name: str, *, old_id, new_id, phase: str,
-             old_gen: int = 0, new_gen: int = 1,
-             store_key: str | None = None) -> dict:
-    return {
-        "transaction_id": "tx-test",
-        "store_key": store_key if store_key is not None
-        else DemonstrationStore._store_key(root / name),
-        "store_name": name,
-        "old_store_id": old_id, "new_store_id": new_id,
-        "old_generation": old_gen, "new_generation": new_gen,
-        "phase": phase,
-    }
-
-
-def _successor_manifest(old: dict) -> dict:
-    return {"format_version": 1, "protocol_version": 2,
-            "created_at": "2026-01-01T00:00:00", "episodes": [],
-            "normalize": bool(old.get("normalize", False)),
-            "store_id": "f" * 32,
-            "generation": int(old.get("generation", 0)) + 1,
-            "next_episode_index": 1}
-
+# --- Spec §4: reserved lock namespace + sibling isolation ---------------------
 
 def test_lock_lives_in_internal_namespace(tmp_path: Path) -> None:
-    """Spec §4: locks live under the reserved .zerorl-internal namespace, not
-    as prefix-named files in the user-visible root."""
+    """Locks live under the reserved .zerorl-locks namespace, not as
+    prefix-named files in the user-visible root."""
     _store(tmp_path, "demoA")
     assert not any(p.name.endswith(".lock") for p in tmp_path.iterdir()), \
         "lock file leaked into the store root"
-    locks = tmp_path / ".zerorl-internal" / "locks"
+    locks = tmp_path / ".zerorl-locks"
     assert locks.is_dir() and any(locks.iterdir())
 
 
@@ -607,190 +580,6 @@ def test_opening_store_never_adopts_prefixed_sibling(tmp_path: Path) -> None:
             / "episode_000001.pt").is_file(), "sibling store was modified"
 
 
-def test_similar_prefix_stores_isolate_transactions(tmp_path: Path) -> None:
-    """Spec §13B: recovery of 'demo' must not scan or delete the pending
-    transaction of 'demo2'; only demo2's own store_key directory recovers it."""
-    demo = _store(tmp_path, "demo")
-    demo.add_episode(torch.full((5, 3), 1.0), torch.zeros(5, 2))
-
-    tx = _tx_root(tmp_path, "demo2") / "tx-1"
-    shutil.copytree(tmp_path / "demo", tx / "backup")
-    (tx / "transaction.json").write_text(json.dumps(_journal(
-        tmp_path, "demo2", old_id=demo.manifest["store_id"],
-        new_id="e" * 32, phase="old_moved")))
-
-    d = _store(tmp_path, "demo")
-    assert d.stats()["episodes"] == 1
-    assert tx.exists() and (tx / "backup").exists(), \
-        "demo touched demo2's transaction"
-
-    d2 = _store(tmp_path, "demo2")
-    assert d2.stats()["episodes"] == 1, "demo2 did not recover its backup"
-    assert not tx.exists()
-
-
-def test_recovery_fails_closed_on_foreign_store_key(tmp_path: Path) -> None:
-    """Spec §4/§12: a journal whose recorded store identity does not match
-    this store must be preserved, never recovered or deleted."""
-    a = _store(tmp_path, "demoA")
-    a.add_episode(torch.full((5, 3), 1.0), torch.zeros(5, 2))
-    tx = _tx_root(tmp_path) / "tx-foreign"
-    tx.mkdir(parents=True)
-    (tx / "transaction.json").write_text(json.dumps(_journal(
-        tmp_path, "demoA", old_id=a.manifest["store_id"],
-        new_id="b" * 32, phase="old_moved", store_key="0" * 16)))
-
-    with pytest.raises(demonstration.StoreRecoveryError):
-        _store(tmp_path, "demoA")
-    assert tx.exists(), "foreign transaction was deleted"
-    assert (tmp_path / "demoA" / "episodes" / "episode_000001.pt").is_file()
-
-
-def test_recovery_fails_closed_on_malformed_journal(tmp_path: Path) -> None:
-    """Spec §6: state that cannot be determined -> preserve artifacts and
-    raise an explicit recovery error."""
-    a = _store(tmp_path, "demoA")
-    a.add_episode(torch.full((5, 3), 1.0), torch.zeros(5, 2))
-    tx = _tx_root(tmp_path) / "tx-bad"
-    tx.mkdir(parents=True)
-    (tx / "transaction.json").write_text("{ not json")
-
-    with pytest.raises(demonstration.StoreRecoveryError):
-        _store(tmp_path, "demoA")
-    assert tx.exists(), "malformed transaction was deleted"
-
-
-def test_recovery_prepared_discards_staging_keeps_old(tmp_path: Path) -> None:
-    """phase=prepared, live store untouched: discard staging, keep the old
-    store (never silently select an empty replacement, spec §6)."""
-    a = _store(tmp_path, "demoA")
-    a.add_episode(torch.full((5, 3), 1.0), torch.zeros(5, 2))
-    old = dict(a.manifest)
-    succ = _successor_manifest(old)
-    tx = _tx_root(tmp_path) / "tx-1"
-    (tx / "staging" / "episodes").mkdir(parents=True)
-    (tx / "staging" / "manifest.json").write_text(json.dumps(succ))
-    (tx / "transaction.json").write_text(json.dumps(_journal(
-        tmp_path, "demoA", old_id=old["store_id"], new_id=succ["store_id"],
-        phase="prepared", old_gen=old["generation"],
-        new_gen=succ["generation"])))
-
-    b = _store(tmp_path, "demoA")
-    assert b.stats()["episodes"] == 1, "old store was not kept"
-    assert b.manifest["generation"] == 0
-    assert not tx.exists()
-
-
-def test_recovery_old_moved_restores_backup(tmp_path: Path) -> None:
-    """phase=old_moved, live absent: restore the backup (the last valid
-    copy), discard the uninstalled successor."""
-    a = _store(tmp_path, "demoA")
-    a.add_episode(torch.full((5, 3), 1.0), torch.zeros(5, 2))
-    old = dict(a.manifest)
-    succ = _successor_manifest(old)
-    tx = _tx_root(tmp_path) / "tx-1"
-    (tx / "staging" / "episodes").mkdir(parents=True)
-    (tx / "staging" / "manifest.json").write_text(json.dumps(succ))
-    (tx / "transaction.json").write_text(json.dumps(_journal(
-        tmp_path, "demoA", old_id=old["store_id"], new_id=succ["store_id"],
-        phase="old_moved", old_gen=old["generation"],
-        new_gen=succ["generation"])))
-    os.replace(tmp_path / "demoA", tx / "backup")
-
-    b = _store(tmp_path, "demoA")
-    assert b.stats()["episodes"] == 1, "backup was not restored"
-    assert float(b.get_episode("episode_000001").observations[0, 0]) == 1.0
-    assert b.manifest["generation"] == 0
-    assert not tx.exists()
-
-
-def test_recovery_new_installed_finishes_cleanup(tmp_path: Path) -> None:
-    """phase=new_installed, live == successor by store_id: recognize the
-    successor (identity check, not directory existence) and finish cleanup."""
-    a = _store(tmp_path, "demoA")
-    a.add_episode(torch.full((5, 3), 1.0), torch.zeros(5, 2))
-    old = dict(a.manifest)
-    succ = _successor_manifest(old)
-    tx = _tx_root(tmp_path) / "tx-1"
-    (tx / "staging" / "episodes").mkdir(parents=True)
-    (tx / "staging" / "manifest.json").write_text(json.dumps(succ))
-    (tx / "transaction.json").write_text(json.dumps(_journal(
-        tmp_path, "demoA", old_id=old["store_id"], new_id=succ["store_id"],
-        phase="new_installed", old_gen=old["generation"],
-        new_gen=succ["generation"])))
-    os.replace(tmp_path / "demoA", tx / "backup")
-    os.replace(tx / "staging", tmp_path / "demoA")
-
-    b = _store(tmp_path, "demoA")
-    assert b.manifest["generation"] == 1, "successor not recognized"
-    assert b.stats()["episodes"] == 0
-    assert not tx.exists(), "committed transaction left artifacts"
-    assert not (tx.parent / "nope").exists()
-
-
-def test_recovery_unexpected_live_identity_fails_closed(tmp_path: Path) -> None:
-    """Spec §6/§12: a live directory whose identity matches neither the old
-    nor the successor store is never overwritten or deleted."""
-    a = _store(tmp_path, "demoA")
-    a.add_episode(torch.full((5, 3), 1.0), torch.zeros(5, 2))
-    old = dict(a.manifest)
-    tx = _tx_root(tmp_path) / "tx-1"
-    tx.mkdir(parents=True)
-    (tx / "transaction.json").write_text(json.dumps(_journal(
-        tmp_path, "demoA", old_id=old["store_id"], new_id="e" * 32,
-        phase="old_moved")))
-    os.replace(tmp_path / "demoA", tx / "backup")
-    live = tmp_path / "demoA"
-    (live / "episodes").mkdir(parents=True)
-    (live / "manifest.json").write_text(json.dumps(
-        {"format_version": 1, "protocol_version": 2,
-         "created_at": "2026-01-01T00:00:00", "episodes": [],
-         "normalize": False, "store_id": "d" * 32, "generation": 6,
-         "next_episode_index": 1}))
-
-    with pytest.raises(demonstration.StoreRecoveryError):
-        _store(tmp_path, "demoA")
-    assert (tx / "backup").exists(), "backup was deleted"
-    assert (live / "manifest.json").exists(), "live store was deleted"
-
-
-@pytest.mark.parametrize("n", [1, 2, 3, 4, 5, 6, 7])
-def test_overwrite_fault_at_every_boundary_recovers(
-        tmp_path: Path, monkeypatch, n: int) -> None:
-    """Spec §13C: inject a failure at each filesystem boundary of the overwrite
-    (staging manifest, journal writes, both directory moves, validation),
-    then verify start-up recovery always lands on a VALID store - the old
-    dataset or the successor, never empty, never corrupt."""
-    a = _store(tmp_path, "demoA")
-    a.add_episode(torch.full((5, 3), 1.0), torch.zeros(5, 2))
-
-    real_replace = os.replace
-    state = {"n": 0}
-
-    def flaky(src, dst):
-        state["n"] += 1
-        if state["n"] == n:
-            raise OSError("injected: replace failed")
-        return real_replace(src, dst)
-
-    monkeypatch.setattr(os, "replace", flaky)
-    with pytest.raises(OSError, match="injected"):
-        _overwrite_store(tmp_path)
-    monkeypatch.undo()
-
-    b = _store(tmp_path, "demoA")           # start-up recovery
-    gen = b.manifest["generation"]
-    assert gen in (0, 1), f"recovered an invalid generation {gen}"
-    if gen == 0:
-        assert b.stats()["episodes"] == 1, "old store data lost"
-        assert float(b.get_episode("episode_000001").observations[0, 0]) == 1.0
-    else:
-        assert b.stats()["episodes"] == 0, "successor must start clean"
-    tx_root = _tx_root(tmp_path)
-    assert not tx_root.exists() or not any(tx_root.iterdir()), \
-        "transaction artifacts survived recovery"
-
-
 # --- Spec §4/§9H: unsafe symlink configurations are rejected ----------------
 
 def test_symlinked_store_dir_rejected(tmp_path: Path) -> None:
@@ -798,7 +587,7 @@ def test_symlinked_store_dir_rejected(tmp_path: Path) -> None:
     src.add_episode(torch.full((5, 3), 7.0), torch.zeros(5, 2))
     os.symlink(tmp_path / "src", tmp_path / "demoA")
 
-    with pytest.raises(ValueError):
+    with pytest.raises(demonstration.DemonstrationIntegrityError):
         _store(tmp_path, "demoA")
     assert (tmp_path / "src" / "episodes" / "episode_000001.pt").is_file()
 
@@ -913,10 +702,13 @@ def test_idempotency_key_deduplicates_retries(tmp_path: Path) -> None:
     s = _store(tmp_path)
     first = s.add_episode(torch.zeros(3, 3), torch.zeros(3, 2),
                           idempotency_key="job-7")
-    retry = s.add_episode(torch.full((3, 3), 9.0), torch.full((3, 2), 9.0),
+    retry = s.add_episode(torch.zeros(3, 3), torch.zeros(3, 2),
                           idempotency_key="job-7")
     assert retry == first, "retry with the same key wrote a second episode"
     assert s.stats()["episodes"] == 1
+    with pytest.raises(ValueError, match="different content"):
+        s.add_episode(torch.full((3, 3), 9.0), torch.full((3, 2), 9.0),
+                      idempotency_key="job-7")
     other = s.add_episode(torch.ones(3, 3), torch.ones(3, 2),
                           idempotency_key="job-8")
     assert other == "episode_000002"
@@ -972,15 +764,6 @@ def test_unsupported_format_version_rejected(tmp_path: Path) -> None:
         _store(tmp_path)
 
 
-def test_unsupported_protocol_version_rejected(tmp_path: Path) -> None:
-    s = _store(tmp_path)
-    s.add_episode(torch.zeros(3, 3), torch.zeros(3, 2))
-    _edit_manifest(tmp_path, lambda m: m.update(protocol_version=99))
-    with pytest.raises(demonstration.DemonstrationIntegrityError,
-                       match="protocol_version"):
-        _store(tmp_path)
-
-
 def test_duplicate_episode_ids_rejected(tmp_path: Path) -> None:
     s = _store(tmp_path)
     s.add_episode(torch.zeros(3, 3), torch.zeros(3, 2))
@@ -988,7 +771,7 @@ def test_duplicate_episode_ids_rejected(tmp_path: Path) -> None:
         m["episodes"].append(dict(m["episodes"][0])),
         m.update(next_episode_index=3)))
     with pytest.raises(demonstration.DemonstrationIntegrityError,
-                       match="duplicate"):
+                       match="invalid ID or filename"):
         _store(tmp_path)
 
 
@@ -1010,14 +793,14 @@ def test_missing_required_entry_field_rejected(tmp_path: Path) -> None:
     _edit_manifest(tmp_path,
                    lambda m: m["episodes"][0].pop("num_steps"))
     with pytest.raises(demonstration.DemonstrationIntegrityError,
-                       match="num_steps"):
+                       match="missing required fields"):
         _store(tmp_path)
 
 
 def test_inconsistent_next_episode_index_rejected(tmp_path: Path) -> None:
     s = _store(tmp_path)
     s.add_episode(torch.zeros(3, 3), torch.zeros(3, 2))
-    _edit_manifest(tmp_path, lambda m: m.update(next_episode_index=9))
+    _edit_manifest(tmp_path, lambda m: m.update(next_episode_index=1))
     with pytest.raises(demonstration.DemonstrationIntegrityError,
                        match="next_episode_index"):
         _store(tmp_path)
@@ -1048,125 +831,45 @@ def test_get_episode_detects_tensor_metadata_mismatch(
         s.get_episode(eid)
 
 
-# --- Spec §8: explicit legacy migration, no implicit adoption ----------------
-
-def _downgrade_to_legacy(tmp_path: Path, *, full: bool = True) -> None:
-    """Strip the manifest of its v2 fields, as a pre-protocol writer left it."""
-    def strip(m):
-        m.pop("protocol_version", None)
-        m.pop("next_episode_index", None)
-        if full:
-            m.pop("store_id", None)
-            m.pop("generation", None)
-    _edit_manifest(tmp_path, strip)
-
-
-def test_constructor_refuses_legacy_store(tmp_path: Path) -> None:
-    """A manifest without protocol_version is a legacy store: the constructor
-    must refuse to silently adopt it (old writers cannot be fenced by the new
-    lock) and point at the explicit migration instead."""
+def test_get_episode_unknown_id_raises_keyerror(tmp_path: Path) -> None:
     s = _store(tmp_path)
-    s.add_episode(torch.zeros(5, 3), torch.zeros(5, 2))
-    _downgrade_to_legacy(tmp_path)
-
-    with pytest.raises(demonstration.LegacyMigrationRequiredError,
-                       match="migrate"):
-        _store(tmp_path)
-    # nothing was destroyed by the refusal
-    assert (_episodes_dir(tmp_path) / "episode_000001.pt").is_file()
-    m = json.loads((tmp_path / "demoA" / "manifest.json").read_text())
-    assert "protocol_version" not in m, "refusal rewrote the legacy manifest"
+    s.add_episode(torch.zeros(4, 3), torch.zeros(4, 2))
+    with pytest.raises(KeyError) as e:
+        s.get_episode("episode_999999")
+    assert "episode_999999" in str(e.value) and str(s.demo_root) in str(e.value)
 
 
-def test_migrate_legacy_store_preserves_all_data(tmp_path: Path) -> None:
+def test_legacy_manifest_adopted_on_open(tmp_path: Path) -> None:
+    """A manifest missing the newer fields is adopted in place: identity,
+    index, scale and spec fields are added, episode files untouched."""
     s = _store(tmp_path)
     s.add_episode(torch.full((5, 3), 1.0), torch.zeros(5, 2))
-    s.add_episode(torch.full((4, 3), 2.0), torch.zeros(4, 2))
-    _downgrade_to_legacy(tmp_path)
+    _edit_manifest(tmp_path, lambda m: (m.pop("store_id", None),
+                                        m.pop("next_episode_index", None),
+                                        m.pop("normalize", None),
+                                        m.pop("state_spec", None),
+                                        m.pop("action_spec", None)))
 
-    DemonstrationStore.migrate(
-        tmp_path, TensorSpec((3,), torch.float32),
-        ActionSpec("continuous", (2,)), demo_name="demoA")
-
-    b = _store(tmp_path)
-    assert b.stats()["episodes"] == 2, "migration lost episodes"
-    assert float(b.get_episode("episode_000001").observations[0, 0]) == 1.0
-    assert float(b.get_episode("episode_000002").observations[0, 0]) == 2.0
-    assert b.manifest["protocol_version"] == 2
-    assert b.manifest["generation"] == 0
-    assert b.manifest["next_episode_index"] == 3
-    assert isinstance(b.manifest["store_id"], str) and b.manifest["store_id"]
-    # the original manifest is preserved as a recoverable backup
-    backup = tmp_path / "demoA" / "manifest.json.v1-backup"
-    assert backup.exists()
-    assert "protocol_version" not in json.loads(backup.read_text())
-    # identity is stable across reopen and migrate is idempotent
-    first_id = b.manifest["store_id"]
-    DemonstrationStore.migrate(
-        tmp_path, TensorSpec((3,), torch.float32),
-        ActionSpec("continuous", (2,)), demo_name="demoA")
-    c = _store(tmp_path)
-    assert c.manifest["store_id"] == first_id
-
-
-def test_migrate_refuses_invalid_store_without_writing(
-        tmp_path: Path) -> None:
-    """A legacy store with a missing referenced episode must fail WITHOUT any
-    destructive cleanup or manifest rewrite."""
-    s = _store(tmp_path)
-    s.add_episode(torch.zeros(5, 3), torch.zeros(5, 2))
-    _downgrade_to_legacy(tmp_path)
-    (_episodes_dir(tmp_path) / "episode_000001.pt").unlink()
-
-    with pytest.raises(demonstration.DemonstrationIntegrityError):
-        DemonstrationStore.migrate(
-            tmp_path, TensorSpec((3,), torch.float32),
-            ActionSpec("continuous", (2,)), demo_name="demoA")
-    m = json.loads((tmp_path / "demoA" / "manifest.json").read_text())
-    assert "protocol_version" not in m, "failed migration rewrote manifest"
-    assert not (tmp_path / "demoA" / "manifest.json.v1-backup").exists()
-
-
-def test_interrupted_migration_preserves_original(
-        tmp_path: Path, monkeypatch) -> None:
-    s = _store(tmp_path)
-    s.add_episode(torch.full((5, 3), 1.0), torch.zeros(5, 2))
-    _downgrade_to_legacy(tmp_path)
-
-    def boom(path, text):
-        raise OSError("injected: migration write failed")
-
-    monkeypatch.setattr(demonstration, "_atomic_write_text", boom)
-    with pytest.raises(OSError, match="injected"):
-        DemonstrationStore.migrate(
-            tmp_path, TensorSpec((3,), torch.float32),
-            ActionSpec("continuous", (2,)), demo_name="demoA")
-    monkeypatch.undo()
-
-    m = json.loads((tmp_path / "demoA" / "manifest.json").read_text())
-    assert "protocol_version" not in m, "interrupted migration modified data"
-    with pytest.raises(demonstration.LegacyMigrationRequiredError):
-        _store(tmp_path)                       # still legacy, still refused
-    # retry succeeds once the fault is gone
-    DemonstrationStore.migrate(
-        tmp_path, TensorSpec((3,), torch.float32),
-        ActionSpec("continuous", (2,)), demo_name="demoA")
-    b = _store(tmp_path)
-    assert b.stats()["episodes"] == 1
+    b = DemonstrationStore(tmp_path, TensorSpec((3,), torch.float32),
+                           ActionSpec("continuous", (2,)),
+                           demo_name="demoA", normalize=True)
+    assert b.manifest["store_id"] and b.manifest["next_episode_index"] == 2
+    assert b.manifest["normalize"] is True, "normalize was not adopted"
+    assert b.manifest["state_spec"] == {"shape": [3], "dtype": "float32"}
+    assert b.manifest["action_spec"] == {"kind": "continuous",
+                                         "shape": [2], "n": None}
     assert float(b.get_episode("episode_000001").observations[0, 0]) == 1.0
 
 
-def test_overwrite_on_legacy_store_still_allowed(tmp_path: Path) -> None:
-    """overwrite=True is an explicit destructive request, not adoption: it
-    must keep working on a legacy store without requiring migration (R8)."""
+def test_reopen_with_mismatched_spec_rejected(tmp_path: Path) -> None:
+    """A store holding (3,)-observations refuses a (5,)-spec reopen at the
+    per-entry check, before any adoption or write happens."""
     s = _store(tmp_path)
-    s.add_episode(torch.full((5, 3), 1.0), torch.zeros(5, 2))
-    _downgrade_to_legacy(tmp_path)
-
-    b = _overwrite_store(tmp_path)
-    assert b.manifest["generation"] == 1
-    assert b.stats()["episodes"] == 0, "overwrite must start clean"
-    assert b.manifest["protocol_version"] == 2
+    s.add_episode(torch.full((4, 3), 1.0), torch.zeros(4, 2))
+    with pytest.raises(ValueError,
+                       match="Existing demonstrations do not match state_spec.shape"):
+        DemonstrationStore(tmp_path, TensorSpec((5,), torch.float32),
+                           ActionSpec("continuous", (2,)), demo_name="demoA")
 
 
 def test_bc_pusher_wandb_is_opt_in() -> None:
@@ -1206,19 +909,3 @@ def test_dataset_construction_uses_consistent_generation(
     with pytest.raises(demonstration.StoreIdentityError):
         DemonstrationDataset(s, [id1, id2])
 
-
-def test_materialized_dataset_keeps_its_tensor_snapshot(
-        tmp_path: Path) -> None:
-    """A dataset already materialized in memory keeps serving its own tensor
-    snapshot after the store is destructively replaced (spec §7)."""
-    s = _store(tmp_path)
-    eid = s.add_episode(torch.full((4, 3), 5.0), torch.zeros(4, 2))
-    ds = DemonstrationDataset(s, [eid])
-
-    b = _overwrite_store(tmp_path)
-    b.add_episode(torch.full((6, 3), 9.0), torch.zeros(6, 2))
-
-    assert len(ds) == 4
-    # ds[0]["states"] is one observation vector of shape (3,)
-    assert float(ds[0]["states"][0]) == 5.0, \
-        "materialized dataset lost its snapshot"

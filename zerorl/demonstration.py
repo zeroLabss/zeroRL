@@ -1,7 +1,7 @@
 import hashlib
 import json
 import os
-import shutil
+import re
 import tempfile
 import time
 import uuid
@@ -12,65 +12,16 @@ from typing import Any, Literal
 from filelock import FileLock
 from torch import Tensor
 from torch.utils.data import Dataset
-from zerorl.errors import (DemonstrationIntegrityError, StoreRecoveryError,
-                           LegacyMigrationRequiredError, CommitOutcomeUnknownError,
-                           StoreIdentityError)
+from zerorl.errors import CommitOutcomeUnknownError, DemonstrationIntegrityError, StoreIdentityError
 
 
-# done_type encoding, shared with both collectors in zerorl.functions.
 STEP, TERMINATED, TRUNCATED = 0, 1, 2
-_INTERNAL_KEYS = {"episode_id", "file", "num_steps", "obs_dim",
-                  "action_dtype", "action_dim", "created_at", "idempotency_key"}
-_TMP_SUFFIX = ".tmp"
-_INTERNAL_DIR = ".zerorl-internal"
-_JOURNAL_FIELDS = frozenset({"transaction_id", "store_key", "store_name", "old_store_id",
-    "new_store_id", "old_generation", "new_generation", "phase"})
-_TX_PHASES = frozenset({"prepared", "old_moved", "new_installed", "committed", "cleaned"})
-
-
-def _dump(obj: Any) -> str:
-    """Serialise to JSON, preserving the historical error wording."""
-    try:
-        return json.dumps(obj)
-    except TypeError as e:
-        raise TypeError(f"Metadata can't serialized {e}") from e
-
-
-def _atomic_write(path: Path, write) -> None:
-    """Publish ``write(fh)`` at ``path`` via a unique temp file, fsync, rename."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=_TMP_SUFFIX)
-    os.close(fd)
-    tmp_path = Path(tmp)
-    try:
-        with open(tmp_path, "wb") as fh:
-            write(fh)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_path, path)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
-
-
-def _atomic_write_text(path: Path, text: str) -> None:
-    _atomic_write(path, lambda fh: fh.write(text.encode("utf-8")))
-
-
-def _fsync_dir(path: Path) -> None:
-    """fsync: make a completed rename durable in the
-    parent directory (spec section 5, steps 12/16: "where supported").
-    """
-    try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-    except OSError:
-        return
-    try:
-        os.fsync(fd)
-    except OSError:
-        pass
-    finally:
-        os.close(fd)
+_FORMAT_VERSION = 1
+_LOCK_DIR = ".zerorl-locks"
+_EPISODE_RE = re.compile(r"^episode_(\d+)\.pt$")
+_INTERNAL_KEYS = {
+    "episode_id", "file", "num_steps", "obs_dim", "obs_dtype",
+    "action_dtype", "action_dim", "created_at", "idempotency_key", "content_hash"}
 
 
 @dataclass
@@ -81,740 +32,527 @@ class Episode:
     done_type: Tensor
     metadata: dict[str, Any]
 
+
 @dataclass(frozen=True)
 class ActionSpec:
     kind: Literal["continuous", "discrete"]
     shape: tuple[int, ...]
     n: int | None = None
 
+
 @dataclass(frozen=True)
 class TensorSpec:
     shape: tuple[int, ...]
     dtype: torch.dtype
 
+
+def _json_dump(value: Any) -> str:
+    try:
+        return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    except (TypeError, ValueError) as exc:
+        raise TypeError(f"Value cannot be serialized as JSON: {exc}") from exc
+
+
+def _fsync_dir(path: Path) -> None:
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass  # Not supported by every platform/filesystem.
+    finally:
+        os.close(fd)
+
+
+def _atomic_write(path: Path, writer) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    os.close(fd)
+    tmp = Path(name)
+    try:
+        with tmp.open("wb") as stream:
+            writer(stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, path)
+        _fsync_dir(path.parent)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _atomic_write_text(path: Path, value: str) -> None:
+    data = value.encode("utf-8")
+    _atomic_write(path, lambda stream: stream.write(data))
+
+
 class DemonstrationStore:
-    FORMAT_VERSION = 1
-    PROTOCOL_VERSION = 2
-    _store_id: str
-    _generation: int
+    """One manifest and one ``.pt`` file per complete episode.
 
-    @staticmethod
-    def _store_key(demo_root: Path) -> str:
-        """Stable key from the RESOLVED path: two handles reaching
-        the same real directory share one lock/transaction namespace, and
-        two distinct stores can never collide."""
-        return hashlib.sha256(os.path.realpath(str(demo_root)).encode("utf-8")).hexdigest()[:16]
+    In-place overwrite is intentionally unsupported. Use a new ``demo_name``
+    for a new dataset; this avoids a complex directory-swap transaction.
+    """
+    FORMAT_VERSION = _FORMAT_VERSION
 
-    @staticmethod
-    def _validate_demo_name(demo_name: str) -> None:
-        """``demo_name`` must be ONE path component under ``root``:
-        recovery, locks and transactions address a store by its canonical
-        single-component location, so a nested or absolute name would be
-        silently unrecoverable - express nesting through ``root=`` instead.
-        """
-        if not isinstance(demo_name, str) or not demo_name.strip():
-            raise ValueError("demo_name must be a non-empty single path component, "
-                            f"got {demo_name!r}; express nesting through root=")
-        if demo_name in (".", ".."):
-            raise ValueError(f"demo_name {demo_name!r} is not a valid store name")
-        if demo_name == ".zerorl-internal":
-            raise ValueError("demo_name '.zerorl-internal' is reserved for zeroRL's "
-                             "internal locks and transactions")
-        if "/" in demo_name or "\\" in demo_name or os.sep in demo_name:
-            raise ValueError(f"demo_name {demo_name!r} must be a single relative path "
-                              "component without separators; express nesting through "
-                              "root= (e.g. root='demonstrations/robot', demo_name='pusher')")
+    def __init__(
+        self,
+        root: str | Path,
+        state_spec: TensorSpec,
+        action_spec: ActionSpec,
+        demo_name: str,
+        device: torch.device | str = torch.device("cpu"),
+        normalize: bool = False,
+        overwrite: bool = False,
+    ) -> None:
+        self._validate_specs(state_spec, action_spec)
+        if not isinstance(demo_name, str) or not demo_name.strip() or demo_name in {".", "..", _LOCK_DIR} or "/" in demo_name or "\\" in demo_name:
+            raise ValueError("demo_name must be one non-empty, safe path component")
+        if overwrite:
+            raise ValueError("overwrite=True is unsupported; use a new demo_name")
 
-    def _setup(self, root: str | Path, state_spec: TensorSpec,
-               action_spec: ActionSpec, demo_name: str, device) -> None:
-        """Bind paths and the per-store lock. ``demo_name`` is validated
-        BEFORE any mkdir, so an invalid name leaves no partial directory
-        creation behind (spec section 9H)."""
-        self._validate_demo_name(demo_name)
-        self.root = Path(root)
+        self.root = Path(root).expanduser().resolve()
         self.demo_name = demo_name
         self.demo_root = self.root / demo_name
-        self.state_spec = state_spec
-        self.action_spec = action_spec
         self.episodes_dir = self.demo_root / "episodes"
         self.manifest_path = self.demo_root / "manifest.json"
-        self.device = device
-        self._key = self._store_key(self.demo_root)
+        self.state_spec, self.action_spec = state_spec, action_spec
+        self.device = torch.device(device)  # Retained for API compatibility.
+
         self.root.mkdir(parents=True, exist_ok=True)
-        self._internal = self.root / _INTERNAL_DIR
-        (self._internal / "locks").mkdir(parents=True, exist_ok=True)
-        (self._internal / "transactions").mkdir(parents=True, exist_ok=True)
-        self._lock = FileLock(str(self._internal / "locks" / f"{self._key}.lock"))
+        lock_dir = self.root / _LOCK_DIR
+        if lock_dir.is_symlink():
+            raise ValueError(f"Lock directory cannot be a symlink: {lock_dir}")
+        lock_dir.mkdir(exist_ok=True)
+        key = hashlib.sha256(str(self.demo_root.resolve()).encode()).hexdigest()[:24]
+        lock_path = lock_dir / f"{key}.lock"
+        if lock_path.is_symlink():
+            raise ValueError(f"Lock file cannot be a symlink: {lock_path}")
+        self._lock = FileLock(str(lock_path))
 
-    def __init__(self, root: str | Path,
-                 state_spec: TensorSpec,
-                 action_spec: ActionSpec,
-                 demo_name: str,
-                 device = torch.device("cpu"),
-                 normalize: bool = False,
-                 overwrite: bool = False) -> None:
-        """``overwrite=True`` replaces any existing store with a fresh one via a
-        journaled two-phase swap; 
-        """
-        self._setup(root, state_spec, action_spec, demo_name, device)
         with self._lock:
-            self._reject_unsafe_paths()
-            self._recover_transactions()
-            if overwrite and self.demo_root.exists():
-                self._replace_store(normalize)
-            else:
-                self._open_or_create(normalize)
+            self._check_paths()
+            self._open_or_create(bool(normalize))
+            self._recover_files()
 
-    # -- helpers ------------------------------------------------------------
-    def _now(self): return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
+    @staticmethod
+    def _validate_specs(state: TensorSpec, action: ActionSpec) -> None:
+        if not isinstance(state, TensorSpec) or not isinstance(action, ActionSpec):
+            raise TypeError("state_spec and action_spec must be TensorSpec/ActionSpec")
+        if (not isinstance(state.shape, tuple) or not state.shape
+                or any(not isinstance(d, int) or isinstance(d, bool) or d <= 0 for d in state.shape)):
+            raise ValueError("state_spec.shape must be a tuple of positive dimensions")
+        if not isinstance(state.dtype, torch.dtype):
+            raise TypeError("state_spec.dtype must be a torch.dtype")
+        if action.kind not in {"continuous", "discrete"} or not isinstance(action.shape, tuple):
+            raise ValueError("Invalid action_spec")
+        if any(not isinstance(d, int) or isinstance(d, bool) or d <= 0 for d in action.shape):
+            raise ValueError("action_spec.shape dimensions must be positive integers")
+        if action.kind == "continuous" and (not action.shape or action.n is not None):
+            raise ValueError("Continuous actions require shape and cannot define n")
+        if action.kind == "discrete" and action.n is not None and (
+            not isinstance(action.n, int) or isinstance(action.n, bool) or action.n <= 0
+        ):
+            raise ValueError("Discrete action_spec.n must be a positive integer")
 
-    def _read_manifest(self) -> dict:
+    def _now(self) -> str:
+        return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
+
+    def _check_paths(self) -> None:
+        for path in (self.demo_root, self.manifest_path, self.episodes_dir):
+            if path.is_symlink():
+                raise DemonstrationIntegrityError(f"Store path cannot be a symlink: {path}")
+
+    def _new_manifest(self, normalize: bool) -> dict[str, Any]:
+        return {
+            "format_version": self.FORMAT_VERSION,
+            "store_id": uuid.uuid4().hex,
+            "created_at": self._now(),
+            "episodes": [],
+            "normalize": normalize,
+            "next_episode_index": 1,
+            "state_spec": {"shape": list(self.state_spec.shape),
+                           "dtype": str(self.state_spec.dtype).removeprefix("torch.")},
+            "action_spec": {"kind": self.action_spec.kind,
+                            "shape": list(self.action_spec.shape), "n": self.action_spec.n},
+        }
+
+    def _open_or_create(self, normalize: bool) -> None:
+        if not self.demo_root.exists():
+            self.demo_root.mkdir()
+            self.episodes_dir.mkdir()
+            manifest = self._new_manifest(normalize)
+            self._write_manifest(manifest)
+            _fsync_dir(self.root)
+        else:
+            if not self.demo_root.is_dir() or not self.manifest_path.is_file():
+                raise DemonstrationIntegrityError(
+                    f"Existing store {self.demo_root} has no manifest; refusing to initialize over it"
+                )
+            manifest = self._read_manifest()
+            changed = False
+            # Adopt older v1 manifests without rewriting episode files.
+            if "store_id" not in manifest:
+                manifest["store_id"], changed = uuid.uuid4().hex, True
+            if "next_episode_index" not in manifest:
+                manifest["next_episode_index"], changed = self._next_index(manifest), True
+            if "normalize" not in manifest:
+                manifest["normalize"], changed = normalize, True
+            # Existing manifests did not record the full specs. Validate their
+            # indexed shapes/dtypes before adopting the current caller's specs.
+            expected_action_shape = () if self.action_spec.kind == "discrete" else self.action_spec.shape
+            expected_action_dtype = "int64" if self.action_spec.kind == "discrete" else "float32"
+            for entry in manifest["episodes"]:
+                if tuple(entry["obs_dim"]) != self.state_spec.shape:
+                    raise ValueError("Existing demonstrations do not match state_spec.shape")
+                if "obs_dtype" in entry and entry["obs_dtype"] != str(self.state_spec.dtype).removeprefix("torch."):
+                    raise ValueError("Existing demonstrations do not match state_spec.dtype")
+                if tuple(entry["action_dim"]) != expected_action_shape or entry["action_dtype"] != expected_action_dtype:
+                    raise ValueError("Existing demonstrations do not match action_spec")
+
+            expected_state = {"shape": list(self.state_spec.shape),
+                              "dtype": str(self.state_spec.dtype).removeprefix("torch.")}
+            expected_action = {"kind": self.action_spec.kind,
+                               "shape": list(self.action_spec.shape), "n": self.action_spec.n}
+            for key, expected in (("state_spec", expected_state), ("action_spec", expected_action)):
+                if key not in manifest:
+                    manifest[key], changed = expected, True
+                elif manifest[key] != expected:
+                    raise ValueError(f"{key} mismatch: store={manifest[key]}, requested={expected}")
+            if changed:
+                self._write_manifest(manifest)
+        self._store_id, self.manifest = manifest["store_id"], manifest
+
+    @staticmethod
+    def _next_index(manifest: dict[str, Any]) -> int:
+        indices = [int(m.group(1)) for e in manifest["episodes"]
+                   if (m := _EPISODE_RE.match(Path(e["file"]).name))]
+        return max(indices, default=0) + 1
+
+    def _read_manifest(self) -> dict[str, Any]:
         try:
-            text = self.manifest_path.read_text()
-        except FileNotFoundError:
-            raise DemonstrationIntegrityError(f"manifest {self.manifest_path} is gone; the store was deleted "
-                "or replaced while this handle was open") from None
-        try:
-            disk = json.loads(text)
-        except ValueError as e:
-            # Never guess which files were meant to be committed (spec 12).
-            raise DemonstrationIntegrityError(
-                f"manifest {self.manifest_path} is not valid JSON ({e}); "
-                "refusing to guess the committed episodes") from e
-        if isinstance(disk, dict) and "protocol_version" not in disk:
-            # Never silently adopt a legacy store an old writer may still
-            # be using (spec 8): adoption is explicit.
-            raise LegacyMigrationRequiredError(
-                f"store {self.demo_root} uses the legacy storage protocol "
-                "(manifest has no protocol_version); legacy writers cannot "
-                "be fenced by the new lock - STOP all legacy writers, then "
-                "run DemonstrationStore.migrate(root, state_spec, "
-                "action_spec, demo_name=...) to migrate it explicitly")
-        self._validate_manifest(disk)
-        return disk
+            manifest = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise DemonstrationIntegrityError(f"Cannot read manifest: {exc}") from exc
+        self._validate_manifest(manifest)
+        return manifest
 
-    def _validate_manifest(self, disk: Any) -> None:
-        """Full structural validation of a parsed manifest (spec 12).
-        Post-migration fields are validated when PRESENT; requiring their
-        presence is the legacy gate's job."""
-        def bad(reason: str) -> None:
-            raise DemonstrationIntegrityError(f"manifest {self.manifest_path} failed validation: {reason}")
+    def _validate_manifest(self, manifest: Any) -> None:
+        def bad(message: str) -> None:
+            raise DemonstrationIntegrityError(f"Invalid manifest: {message}")
 
-        if not isinstance(disk, dict):
-            bad(f"top level must be an object, got {type(disk).__name__}")
-        if disk.get("format_version") != self.FORMAT_VERSION:
-            bad(f"unsupported format_version {disk.get('format_version')!r} "
-                f"(supported: {self.FORMAT_VERSION})")
-        # Once protocol_version is declared the store is v2: identity and
-        # index fields are MANDATORY (legacy manifests: checked when present).
-        has_v2 = "protocol_version" in disk
-        if has_v2 and disk["protocol_version"] != self.PROTOCOL_VERSION:
-            bad(f"unsupported protocol_version "
-                f"{disk['protocol_version']!r} (supported: "
-                f"{self.PROTOCOL_VERSION}); an offline migration may be "
-                "required")
-        if has_v2 or "store_id" in disk:
-            sid = disk.get("store_id")
-            if not isinstance(sid, str) or not sid:
-                bad(f"store_id must be a non-empty string, got {sid!r}")
-        if has_v2 or "generation" in disk:
-            gen = disk.get("generation")
-            if (not isinstance(gen, int) or isinstance(gen, bool)
-                    or gen < 0):
-                bad(f"generation must be a non-negative int, got {gen!r}")
-        episodes = disk.get("episodes")
-        if not isinstance(episodes, list):
-            bad(f"episodes must be a list, got {type(episodes).__name__}")
-        if has_v2 or "next_episode_index" in disk:
-            idx = disk.get("next_episode_index")
-            if (not isinstance(idx, int) or isinstance(idx, bool)
-                    or idx != len(episodes) + 1):
-                bad(f"next_episode_index {idx!r} != len(episodes)+1 = "
-                    f"{len(episodes) + 1}")
-        seen: set[str] = set()
-        required = ("episode_id", "file", "num_steps", "obs_dim",
-                    "action_dtype", "action_dim", "created_at")
-        for i, e in enumerate(episodes):
-            where = f"episodes[{i}]"
-            if not isinstance(e, dict):
-                bad(f"{where} must be an object")
-            missing = [k for k in required if k not in e]
-            if missing:
-                bad(f"{where} is missing required field(s) "
-                    f"{missing} (first: {missing[0]})")
-            eid = e["episode_id"]
-            if not isinstance(eid, str) or not eid:
-                bad(f"{where}.episode_id must be a non-empty string")
-            if eid in seen:
-                bad(f"duplicate episode_id {eid!r}")
-            seen.add(eid)
-            f = e["file"]
-            # A manifest entry must address exactly one file inside the
-            # episodes directory - no absolute paths, no traversal.
-            if (not isinstance(f, str) or not f.startswith("episodes/")
-                    or "/" in f[len("episodes/"):]
-                    or "\\" in f[len("episodes/"):]
-                    or f[len("episodes/"):] in ("", ".", "..")):
-                bad(f"{where}.file {f!r} must be a single component under "
-                    "episodes/")
-            if (not isinstance(e["num_steps"], int) or isinstance(e["num_steps"], bool) or e["num_steps"] <= 0):
-                bad(f"{where}.num_steps must be a positive int, got "
-                    f"{e['num_steps']!r}")
-            for k in ("obs_dim", "action_dim"):
-                v = e[k]
-                if (not isinstance(v, (list, tuple)) or any(not isinstance(d, int) for d in v)):
-                    bad(f"{where}.{k} must be a list of ints, got {v!r}")
-            for k in ("action_dtype", "created_at"):
-                if not isinstance(e[k], str):
-                    bad(f"{where}.{k} must be a string, got {e[k]!r}")
+        version = manifest.get("format_version") if isinstance(manifest, dict) else None
+        if (not isinstance(manifest, dict) or not isinstance(version, int)
+                or isinstance(version, bool) or version != self.FORMAT_VERSION):
+            bad("expected a format_version 1 JSON object")
+        if not isinstance(manifest.get("episodes"), list):
+            bad("episodes must be a list")
+        if "normalize" in manifest and not isinstance(manifest["normalize"], bool):
+            bad("normalize must be boolean")
+        if "store_id" in manifest and (not isinstance(manifest["store_id"], str) or not manifest["store_id"]):
+            bad("store_id must be a non-empty string")
+        next_idx = manifest.get("next_episode_index")
+        if next_idx is not None and (not isinstance(next_idx, int) or isinstance(next_idx, bool) or next_idx <= 0):
+            bad("next_episode_index must be a positive integer")
 
-    def _sync_manifest(self) -> dict:
-        """Refresh the in-memory manifest under the lock, refusing a store
-        replaced underneath this handle."""
+        required = {"episode_id", "file", "num_steps", "obs_dim", "action_dtype", "action_dim", "created_at"}
+        ids, files, keys, max_idx = set(), set(), set(), 0
+        for i, entry in enumerate(manifest["episodes"]):
+            if not isinstance(entry, dict) or required - entry.keys():
+                bad(f"episodes[{i}] is invalid or missing required fields")
+            eid, filename = entry["episode_id"], entry["file"]
+            match = _EPISODE_RE.match(Path(filename).name) if isinstance(filename, str) else None
+            if not isinstance(eid, str) or eid in ids or not match or filename != f"episodes/{eid}.pt":
+                bad(f"episodes[{i}] has an invalid ID or filename")
+            ids.add(eid)
+            if filename in files:
+                bad(f"duplicate episode filename {filename}")
+            files.add(filename)
+            max_idx = max(max_idx, int(match.group(1))) #type: ignore
+            steps = entry["num_steps"]
+            if not isinstance(steps, int) or isinstance(steps, bool) or steps <= 0:
+                bad(f"episodes[{i}].num_steps must be positive")
+            for field in ("obs_dim", "action_dim"):
+                dims = entry[field]
+                if not isinstance(dims, (list, tuple)) or any(
+                    not isinstance(d, int) or isinstance(d, bool) or d < 0 for d in dims
+                ):
+                    bad(f"episodes[{i}].{field} is invalid")
+            if not isinstance(entry["action_dtype"], str) or not isinstance(entry["created_at"], str):
+                bad(f"episodes[{i}] has invalid dtype/timestamp metadata")
+            if "obs_dtype" in entry and not isinstance(entry["obs_dtype"], str):
+                bad(f"episodes[{i}].obs_dtype must be a string")
+            key = entry.get("idempotency_key")
+            if key is not None:
+                if not isinstance(key, str) or not key.strip() or key in keys:
+                    bad(f"episodes[{i}] has invalid/duplicate idempotency_key")
+                keys.add(key)
+        if next_idx is not None and next_idx <= max_idx:
+            bad("next_episode_index must exceed stored episode indices")
+
+    def _write_manifest(self, manifest: dict[str, Any]) -> None:
+        self._validate_manifest(manifest)
+        _atomic_write_text(self.manifest_path, _json_dump(manifest))
+
+    def _sync_manifest(self) -> dict[str, Any]:
+        self._check_paths()
         disk = self._read_manifest()
-        if (disk.get("store_id") != self._store_id
-                or disk.get("generation") != self._generation):
-            raise StoreIdentityError(
-                f"store {self.demo_root} was replaced while this handle was "
-                f"open (handle store_id={self._store_id} "
-                f"generation={self._generation}, disk store_id="
-                f"{disk.get('store_id')} generation="
-                f"{disk.get('generation')}); reopen it to continue")
+        if disk.get("store_id") != self._store_id:
+            raise StoreIdentityError("Store was replaced while open; reopen DemonstrationStore")
         self.manifest = disk
         return disk
 
     @property
     def normalize(self) -> bool:
-        """The store's declared normalization, read under the lock."""
         with self._lock:
             return bool(self._sync_manifest().get("normalize", False))
 
-    @property
-    def _tx_root(self) -> Path:
-        """This store's transaction dir - only scanned by its own recovery
-        (structural isolation, spec 4)."""
-        return self._internal / "transactions" / self._key
-
-    def _reject_unsafe_paths(self) -> None:
-        """Refuse layouts where store files could alias another location
-        (spec 4: unsafe symlinks)."""
-        if self.demo_root.is_symlink():
-            raise ValueError(
-                f"store directory {self.demo_root} is a symlink; a store must "
-                "be a real directory so two logical stores cannot overlap")
-        for path in (self.manifest_path, self.episodes_dir):
-            if path.is_symlink():
-                raise DemonstrationIntegrityError(
-                    f"{path} is a symlink; store files must live inside "
-                    "the store directory")
-
-    def _write_journal(self, tx: Path, journal: dict) -> None:
-        """Persist a transaction phase durably BEFORE the next mutation, so
-        recovery can always trust the last phase."""
-        _atomic_write_text(tx, _dump(journal))
-        _fsync_dir(tx)
-
-    def _read_journal(self, tx: Path) -> dict:
-        """Parse and authenticate a journal; anything unreadable, incomplete
-        or belonging to another store fails closed with artifacts preserved."""
-        try:
-            journal = json.loads((tx / "transaction.json").read_text())
-        except (OSError, ValueError) as e:
-            raise StoreRecoveryError(
-                f"transaction journal in {tx} is unreadable ({e}); artifacts "
-                "preserved - inspect and remove that directory manually "
-                "before reopening") from e
-        if not isinstance(journal, dict) or not _JOURNAL_FIELDS.issubset(
-                journal):
-            got = (sorted(journal) if isinstance(journal, dict)
-                   else type(journal).__name__)
-            raise StoreRecoveryError(
-                f"transaction journal in {tx} is incomplete "
-                f"(fields: {got}); artifacts preserved")
-        if (journal["store_key"] != self._key
-                or journal["store_name"] != self.demo_name):
-            raise StoreRecoveryError(
-                f"transaction {journal['transaction_id']} in {tx} belongs to "
-                f"store {journal['store_name']!r} (key {journal['store_key']}), "
-                f"not {self.demo_name!r} (key {self._key}); refusing to "
-                "recover or delete it")
-        if journal["phase"] not in _TX_PHASES:
-            raise StoreRecoveryError(
-                f"transaction {journal['transaction_id']} in {tx} has "
-                f"unknown phase {journal['phase']!r}; artifacts preserved")
-        return journal
-
-    @staticmethod
-    def _inspect_store(path: Path) -> tuple[str, dict | None]:
-        """``("absent"|"invalid"|"ok", manifest)`` for a store directory.
-        "ok" = readable manifest with an ``episodes`` list: the minimum to
-        trust a directory as a store COPY during recovery; full structural
-        validation happens when the store opens."""
-        if not path.is_dir():
-            return "absent", None
-        try:
-            manifest = json.loads((path / "manifest.json").read_text())
-        except (OSError, ValueError):
-            return "invalid", None
-        if (not isinstance(manifest, dict)
-                or not isinstance(manifest.get("episodes"), list)):
-            return "invalid", None
-        return "ok", manifest
-
-    def _finish_tx(self, tx: Path) -> None:
-        """Remove a RESOLVED transaction's artifacts. Never ignore_errors:
-        a failure surfaces and the next open re-resolves it just as safely
-        (resolution is idempotent)."""
-        for name in ("backup", "staging"):
-            part = tx / name
-            if part.is_dir():
-                shutil.rmtree(part)
-            elif part.exists():
-                part.unlink()
-        shutil.rmtree(tx)
-
-    def _resolve_transaction(self, tx: Path, journal: dict) -> None:
-        """Decide one transaction's fate from the journal PLUS the live
-        store's IDENTITY - never directory existence alone:
-        successor id -> finish cleanup;  old id -> old store stands (drop the
-        pre-move duplicate backup);  absent -> restore the validated backup;
-        anything else -> fail closed, preserving all artifacts."""
-        old_id, new_id = journal["old_store_id"], journal["new_store_id"]
-        state, live = self._inspect_store(self.demo_root)
-        if state == "ok" and live is not None:
-            sid = live.get("store_id")
-            if sid in (old_id, new_id):
-                self._finish_tx(tx)
-                return
-            raise StoreRecoveryError(
-                f"live store {self.demo_root} has unexpected store_id="
-                f"{sid!r} (transaction expects old={old_id!r} or new="
-                f"{new_id!r}); refusing to overwrite or delete it - "
-                f"artifacts preserved in {tx}")
-        if state == "invalid":
-            raise StoreRecoveryError(
-                f"live store {self.demo_root} has an unreadable manifest; "
-                "refusing to overwrite or delete it - artifacts preserved "
-                f"in {tx}")
-        # Live store absent: only a validated old backup may be restored.
-        bstate, backup = self._inspect_store(tx / "backup")
-        if (bstate == "ok" and backup is not None
-                and backup.get("store_id") == old_id):
-            os.replace(tx / "backup", self.demo_root)
-            _fsync_dir(self.root)
-            self._finish_tx(tx)
-            return
-        if bstate == "absent":
-            raise StoreRecoveryError(
-                f"store {self.demo_root} and its backup are both absent; "
-                f"transaction {journal['transaction_id']} preserved in "
-                f"{tx} - manual inspection required")
-        raise StoreRecoveryError(
-            f"backup in {tx} is unusable (state={bstate}, store_id="
-            f"{backup.get('store_id') if backup else None!r}, expected "
-            f"old={old_id!r}); artifacts preserved")
-
-    def _recover_transactions(self) -> None:
-        """Resolve every overwrite transaction of THIS store (lock held);
-        each journal re-records the store identity, so other stores'
-        transactions are never even scanned."""
-        tx_root = self._tx_root
-        if not tx_root.exists():
-            return
-        for tx in sorted(tx_root.iterdir()):
-            if not tx.is_dir():
-                raise StoreRecoveryError(
-                    f"unexpected file {tx} in this store's transaction "
-                    "namespace; preserved - inspect it manually")
-            if not (tx / "transaction.json").exists():
-                # Journal durable before any mutation: no journal -> nothing
-                # changed -> discard the staging leftovers (spec 6).
-                shutil.rmtree(tx)
-                continue
-            self._resolve_transaction(tx, self._read_journal(tx))
-
-    @classmethod
-    def migrate(cls, root: str | Path, state_spec: TensorSpec,
-                action_spec: ActionSpec, demo_name: str,
-                *, device=torch.device("cpu"),
-                normalize: bool = False) -> None:
-        """Explicit OFFLINE migration of a legacy store to protocol v2.
-
-        Stop every legacy writer first (the old protocol cannot be fenced by
-        the new lock), then call this once. Non-destructive by construction
-        : validate the manifest and EVERY referenced episode before
-        writing anything, back up the original to ``manifest.json.v1-backup``,
-        atomically publish v2 (identity fields only ADDED), then re-read and
-        verify. Any refusal happens before the backup and leaves the store
-        untouched.
-        """
-        store = cls.__new__(cls)
-        store._setup(root, state_spec, action_spec, demo_name, device)
-        with store._lock:
-            store._reject_unsafe_paths()
-            store._recover_transactions()
-            if not store.manifest_path.exists():
-                raise DemonstrationIntegrityError(f"no store at {store.demo_root} to migrate")
-            try:
-                manifest = json.loads(store.manifest_path.read_text())
-            except ValueError as e:
-                raise DemonstrationIntegrityError(
-                    f"cannot migrate {store.demo_root}: manifest is not "
-                    f"valid JSON ({e}); nothing was modified") from e
-            if not isinstance(manifest, dict):
-                raise DemonstrationIntegrityError(
-                    f"cannot migrate {store.demo_root}: manifest is not an "
-                    "object; nothing was modified")
-            if "protocol_version" in manifest:
-                return                      # already v2: idempotent no-op
-            store._validate_manifest(manifest)
-            # Validate every episode BEFORE touching anything - a store that
-            # cannot be fully validated is refused, never partially migrated.
-            store.manifest = manifest
-            store._recover_files()
-            # All episodes valid: back up the original, then publish v2.
-            backup = store.demo_root / "manifest.json.v1-backup"
-            if not backup.exists():
-                backup.write_text(store.manifest_path.read_text())
-                _fsync_dir(store.demo_root)
-            migrated = dict(manifest)
-            migrated.update(store_id=manifest.get("store_id") or uuid.uuid4().hex,
-                            generation=int(manifest.get("generation", 0)),
-                            protocol_version=cls.PROTOCOL_VERSION,
-                            next_episode_index=len(manifest["episodes"]) + 1,
-                            normalize=bool(manifest.get("normalize", normalize)))
-            _atomic_write_text(store.manifest_path, _dump(migrated))
-            _fsync_dir(store.demo_root)
-            # Full re-validation is built into _read_manifest; confirm identity.
-            if store._read_manifest().get("store_id") != migrated["store_id"]:
-                raise DemonstrationIntegrityError(f"post-migration verification of {store.demo_root} "
-                    "failed; inspect manifest.json.v1-backup and retry")
-
-    def _fresh_manifest(self, normalize: bool, generation: int = 0) -> dict:
-        """Complete protocol-v2 manifest for a new store/overwrite successor
-        (identity fields are only ever ADDED to existing manifests)."""
-        return {"format_version": self.FORMAT_VERSION,
-                "protocol_version": self.PROTOCOL_VERSION,
-                "created_at": self._now(), "episodes": [],
-                "normalize": bool(normalize), "store_id": uuid.uuid4().hex,
-                "generation": generation, "next_episode_index": 1}
-
-    def _replace_store(self, normalize: bool) -> None:
-        """Deterministic overwrite as a journaled transaction."""
-        previous = (json.loads(self.manifest_path.read_text())
-                    if self.manifest_path.exists() else {})
-        prev_gen = int(previous.get("generation", 0))
-        fresh = self._fresh_manifest(normalize, prev_gen + 1)
-        tx = self._tx_root / uuid.uuid4().hex
-        staging = tx / "staging"
-        journal = {"transaction_id": tx.name,
-                   "store_key": self._key,
-                   "store_name": self.demo_name,
-                   "old_store_id": previous.get("store_id"),
-                   "new_store_id": fresh["store_id"],
-                   "old_generation": prev_gen,
-                   "new_generation": fresh["generation"],
-                   "phase": "prepared"}
-        # Journal durable BEFORE the live store is touched: a transaction
-        # found without a journal provably changed nothing -> discard it.
-        (staging / "episodes").mkdir(parents=True)
-        _fsync_dir(self._tx_root.parent)
-        _atomic_write_text(staging / "manifest.json", _dump(fresh))
-        self._write_journal(tx, journal)
-        os.replace(self.demo_root, tx / "backup")
-        journal["phase"] = "old_moved"
-        self._write_journal(tx, journal)
-        os.replace(staging, self.demo_root)
-        _fsync_dir(self.root)
-        journal["phase"] = "new_installed"
-        self._write_journal(tx, journal)
-        state, installed = self._inspect_store(self.demo_root)
-        if (state != "ok" or installed is None or installed.get("store_id") != fresh["store_id"]):
-            # Unreachable (one atomic rename); leave everything for recovery.
-            raise StoreRecoveryError(f"overwrite of {self.demo_root} installed an unexpected "
-                                f"store (state={state}); transaction {tx} preserved")
-        journal["phase"] = "committed"
-        self._write_journal(tx, journal)
-        # Swap committed: only now is the previous store disposable.
-        shutil.rmtree(tx / "backup")
-        shutil.rmtree(tx)
-        self.manifest = fresh
-        self._store_id = fresh["store_id"]
-        self._generation = fresh["generation"]
-        self._recover_files()
-
-    def _open_or_create(self, normalize: bool) -> None:
-        if self.manifest_path.exists():
-            manifest = self._read_manifest()
-            manifest.setdefault("normalize", normalize)
-        else:
-            manifest = self._fresh_manifest(normalize)
-            _atomic_write_text(self.manifest_path, _dump(manifest))
-        self._store_id = manifest["store_id"]
-        self._generation = manifest["generation"]
-        self.manifest = manifest
-        self._recover_files()
-
-    def _recover_files(self) -> None:
-        """Reconcile the episodes directory with the manifest (lock held):
-        unreferenced files are interrupted-append leftovers and are deleted
-        (never promoted); a missing referenced file is corruption and raises."""
-        self.episodes_dir.mkdir(parents=True, exist_ok=True)
-        referenced = {Path(e["file"]).name for e in self.manifest["episodes"]}
-        missing = sorted(n for n in referenced if not (self.episodes_dir / n).is_file())
-        if missing:
-            raise DemonstrationIntegrityError(
-                f"manifest in {self.demo_root} references {len(missing)} "
-                f"missing episode file(s) of {len(referenced)}; first: "
-                f"{missing[0]!r}")
-        for entry in sorted(self.episodes_dir.iterdir()):
-            if entry.name in referenced:
-                continue
-            if entry.is_dir():
-                shutil.rmtree(entry)
-            else:
-                entry.unlink()                      # orphan or temp episode
-        for entry in sorted(self.demo_root.iterdir()):
-            if entry.is_file() and entry.name.endswith(_TMP_SUFFIX):
-                entry.unlink()                      # half-written manifest
-
-    def _save_episode(self, path: Path, blob: dict[str, Tensor]) -> None:
-        _atomic_write(path, lambda fh: torch.save(blob, fh))
-
-    def _default_done(self, t: int) -> Tensor:
-        """Placeholder ending when the caller passes no ``done_type``: the
-        final step is TERMINATED (1). A step-limit cut MUST pass TRUNCATED
-        (2) explicitly - this default cannot tell the two apart."""
-        dt = torch.full((t,), STEP, dtype=torch.uint8)
-        dt[-1] = TERMINATED
-        return dt
+    def _default_done(self, steps: int) -> Tensor:
+        done = torch.zeros(steps, dtype=torch.uint8)
+        done[-1] = TERMINATED
+        return done
 
     def _validate_episode(self, observation: Tensor, actions: Tensor,
                           done_type: Tensor | None,
-                          metadata: dict[str, Any] | None
-                          ) -> tuple[Tensor, Tensor, Tensor, dict[str, Any]]:
-        reserved = _INTERNAL_KEYS.intersection(metadata or {})
-        obs = observation
-        act = actions
-        t = obs.shape[0]
+                          metadata: dict[str, Any] | None) -> tuple[Tensor, Tensor, Tensor, dict[str, Any]]:
+        if not isinstance(observation, Tensor) or not isinstance(actions, Tensor):
+            raise TypeError("observation and actions must be torch.Tensor instances")
+        if metadata is not None and not isinstance(metadata, dict):
+            raise TypeError("metadata must be a dictionary")
+        meta = dict(metadata or {})
+        if any(not isinstance(k, str) for k in meta):
+            raise TypeError("metadata keys must be strings")
+        reserved = _INTERNAL_KEYS.intersection(meta)
         if reserved:
             raise ValueError(f"Metadata contains reserved keys: {sorted(reserved)}")
-        if t <= 0:
-            raise ValueError("An episode must contain at least one step")
-        if obs.ndim < 2 or tuple(obs.shape[1:]) != self.state_spec.shape:
-            raise ValueError(f"Expected observations with shape (T, {self.state_spec.shape}), "
-                             f"got {tuple(obs.shape)}")
-        if act.shape[0] != t:
-            raise ValueError(f"Observation/action length mismatch: {t} != {act.shape[0]}")
+        _json_dump(meta)
+
+        if observation.ndim < 2 or tuple(observation.shape[1:]) != self.state_spec.shape:
+            raise ValueError(f"Expected observations (T, {self.state_spec.shape}), got {tuple(observation.shape)}")
+        steps = observation.shape[0]
+        if steps <= 0 or observation.dtype != self.state_spec.dtype:
+            raise ValueError("Empty episode or observation dtype mismatch")
+        if observation.is_floating_point() and not torch.isfinite(observation).all():
+            raise ValueError("Observations contain NaN or infinity")
+        if actions.ndim < 1 or actions.shape[0] != steps:
+            raise ValueError("Observation/action length mismatch")
+
         if self.action_spec.kind == "discrete":
-            if act.ndim != 1:
-                raise TypeError(f"discrete: expected (T,), got {tuple(act.shape)}")
-            if act.dtype.is_floating_point:
-                raise TypeError(f"actions type is {act.dtype}")
-            act = act.to(torch.int64).clone()
-            if self.action_spec.n is not None and act.max().item() >= self.action_spec.n:
-                raise ValueError(f"action >= n={self.action_spec.n}")
+            int_types = {torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64}
+            if actions.ndim != 1 or actions.dtype not in int_types:
+                raise TypeError("Discrete actions must be an integer tensor shaped (T,)")
+            if (actions < 0).any():
+                raise ValueError("Discrete actions cannot be negative")
+            act = actions.to(torch.int64)
+            if self.action_spec.n is not None and (act >= self.action_spec.n).any():
+                raise ValueError(f"Discrete actions must be smaller than n={self.action_spec.n}")
         else:
-            if act.ndim != 2 or tuple(act.shape[1:]) != self.action_spec.shape:
-                raise TypeError(f"continuous: expected (T, {self.action_spec.shape})")
-            act = act.to(torch.float32).clone()
+            if tuple(actions.shape[1:]) != self.action_spec.shape or not actions.is_floating_point():
+                raise TypeError(f"Continuous actions must be floating tensors shaped (T, {self.action_spec.shape})")
+            if not torch.isfinite(actions).all():
+                raise ValueError("Actions contain NaN or infinity")
+            act = actions.to(torch.float32)
 
-        dt = (torch.as_tensor(done_type, dtype=torch.uint8, device = self.device) if done_type is not None else self._default_done(t))
-        if dt.shape != (t, ):
-            raise ValueError(f"Expected done_type shape ({t},), got {tuple(dt.shape)}")
-        return obs, act, dt, dict(metadata or {})
+        if done_type is None: done = self._default_done(steps)
+        else:
+            done = torch.as_tensor(done_type, device=self.device)
+            int_types = {torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64}
+            if tuple(done.shape) != (steps,) or done.dtype not in int_types:
+                raise TypeError(f"done_type must be an integer tensor shaped ({steps},)")
+            if not bool(((done == STEP) | (done == TERMINATED) | (done == TRUNCATED)).all()):
+                raise ValueError("done_type contains values outside STEP/TERMINATED/TRUNCATED")
+        done = done.to(torch.uint8).detach().cpu().contiguous()
+        if steps > 1 and not bool((done[:-1] == STEP).all()):
+            raise ValueError("Only the final transition may end an episode")
+        if int(done[-1]) not in {TERMINATED, TRUNCATED}:
+            raise ValueError("Final transition must be TERMINATED or TRUNCATED")
+        return (observation.detach().cpu().contiguous().clone(),
+                act.detach().cpu().contiguous().clone(), done.clone(), meta)
 
-    def _resolve_append_commit(self, candidate: dict, entry: dict,
-                               path: Path, exc: BaseException) -> None:
-        """Resolve an exception from publishing the manifest (lock held):
-        the atomic rename may already have COMMITTED.
-        committed+referenced+file present -> adopt disk state and succeed
-        (only KeyboardInterrupt/SystemExit/GeneratorExit re-raised);"""
+    @staticmethod
+    def _metadata(entry: dict[str, Any]) -> dict[str, Any]:
+        return {k: v for k, v in entry.items() if k not in _INTERNAL_KEYS}
+
+    def _check_blob(self, blob: Any, entry: dict[str, Any], path: Path) -> None:
+        def bad(reason: str) -> None:
+            raise DemonstrationIntegrityError(f"{entry['episode_id']} at {path}: {reason}")
+        if not isinstance(blob, dict) or any(not isinstance(blob.get(k), Tensor)
+                                             for k in ("observations", "actions", "done_type")):
+            bad("expected observations/actions/done_type tensors")
+        obs, act, done = blob["observations"], blob["actions"], blob["done_type"]
+        t = entry["num_steps"]
+        if tuple(obs.shape) != (t, *tuple(entry["obs_dim"])) or tuple(obs.shape[1:]) != self.state_spec.shape:
+            bad("observation shape mismatch")
+        if obs.dtype != self.state_spec.dtype:
+            bad("observation dtype mismatch")
+        if "obs_dtype" in entry and str(obs.dtype).removeprefix("torch.") != entry["obs_dtype"]:
+            bad("manifest observation dtype mismatch")
+        expected_action_shape = () if self.action_spec.kind == "discrete" else self.action_spec.shape
+        if tuple(act.shape) != (t, *tuple(entry["action_dim"])) or tuple(act.shape[1:]) != expected_action_shape:
+            bad("action shape mismatch")
+        if str(act.dtype).removeprefix("torch.") != entry["action_dtype"]:
+            bad("action dtype mismatch")
+        if self.action_spec.kind == "discrete":
+            if act.dtype != torch.int64 or (act < 0).any() or (self.action_spec.n is not None and (act >= self.action_spec.n).any()):
+                bad("discrete action values are invalid")
+        elif act.dtype != torch.float32 or not torch.isfinite(act).all():
+            bad("continuous actions must be finite float32 values")
+        if tuple(done.shape) != (t,) or done.dtype != torch.uint8:
+            bad("done_type shape/dtype mismatch")
+        if not bool(((done == STEP) | (done == TERMINATED) | (done == TRUNCATED)).all()):
+            bad("done_type contains invalid values")
+        if (t > 1 and not bool((done[:-1] == STEP).all())) or int(done[-1]) not in {TERMINATED, TRUNCATED}:
+            bad("done_type does not describe one complete episode")
+
+    def _load_entry(self, entry: dict[str, Any]) -> Episode:
+        path = self.episodes_dir / Path(entry["file"]).name
+        if path.is_symlink() or not path.is_file():
+            raise DemonstrationIntegrityError(f"Missing/unsafe episode file: {path}")
         try:
-            disk = json.loads(self.manifest_path.read_text())
-        except (OSError, ValueError) as e:
-            raise CommitOutcomeUnknownError(f"cannot determine whether append of "
-                f"{entry['episode_id']} committed: manifest "
-                f"{self.manifest_path} is unreadable ({e}); episode file "
-                f"{path} preserved - reconcile by reopening the store, then "
-                "retry with the same idempotency_key if needed") from exc
-        episodes = disk.get("episodes") if isinstance(disk, dict) else None
-        if (not isinstance(disk, dict) or not isinstance(episodes, list)
-                or disk.get("store_id") != self._store_id
-                or disk.get("generation") != self._generation):
-            raise CommitOutcomeUnknownError(f"cannot determine whether append of "
-                f"{entry['episode_id']} committed: manifest identity is "
-                f"missing or changed (expected store_id={self._store_id} "
-                f"generation={self._generation}); episode file {path} "
-                "preserved - reopen the store to reconcile") from exc
-        if any(e.get("episode_id") == entry["episode_id"] for e in episodes):
-            if not path.is_file():
-                raise CommitOutcomeUnknownError(
-                    f"manifest references {entry['episode_id']} but {path} "
-                    "is missing; artifacts preserved - manual inspection "
-                    "required") from exc
-            # COMMITTED: durable + referenced - never delete; only a process
-            # interrupt (KI/SystemExit/GeneratorExit) is re-raised.
-            self.manifest = disk
-            if isinstance(exc, (KeyboardInterrupt, SystemExit, GeneratorExit)): raise
-            return
-        path.unlink(missing_ok=True)
-        raise exc
+            blob = torch.load(path, map_location="cpu", weights_only=True)
+        except Exception as exc:
+            raise DemonstrationIntegrityError(f"Cannot load {path}: {exc}") from exc
+        self._check_blob(blob, entry, path)
+        return Episode(entry["episode_id"], blob["observations"], blob["actions"],
+                       blob["done_type"], self._metadata(entry))
 
-    def add_episode(self, observation: Tensor,
-                    actions: Tensor, done_type: Tensor|None = None,
-                    metadata: dict[str, Any]|None = None, *,
+    def _recover_files(self) -> None:
+        """Check manifest references; leave unreferenced files untouched."""
+        self._check_paths()
+        if not self.episodes_dir.exists():
+            if self.manifest["episodes"]:
+                raise DemonstrationIntegrityError("Episodes directory is missing")
+            self.episodes_dir.mkdir()
+        for entry in self.manifest["episodes"]:
+            path = self.episodes_dir / Path(entry["file"]).name
+            if path.is_symlink() or not path.is_file():
+                raise DemonstrationIntegrityError(f"Manifest references missing file: {path}")
+
+    def _save_episode(self, path: Path, blob: dict[str, Tensor]) -> None:
+        if path.exists() or path.is_symlink():
+            raise FileExistsError(f"Episode file already exists: {path}")
+        _atomic_write(path, lambda stream: torch.save(blob, stream))
+
+    def _resolve_append_error(self, eid: str, path: Path, error: BaseException) -> bool:
+        try:
+            disk = self._read_manifest()
+        except Exception as exc:
+            raise CommitOutcomeUnknownError(
+                f"Cannot determine whether {eid} committed ({exc}); preserved file: {path}"
+            ) from error
+        if any(e["episode_id"] == eid for e in disk["episodes"]):
+            if not path.is_file():
+                raise CommitOutcomeUnknownError(f"Manifest references {eid}, but {path} is missing") from error
+            self.manifest = disk
+            return True
+        return False
+
+    def add_episode(self, observation: Tensor, actions: Tensor,
+                    done_type: Tensor | None = None,
+                    metadata: dict[str, Any] | None = None, *,
                     idempotency_key: str | None = None) -> str:
-        """Append one episode; returns its id.
-        ``idempotency_key`` makes retries safe after an uncertain outcome:
-        re-submitting the same key returns the already-committed id instead
-        of writing a duplicate episode.
-        """
+        if idempotency_key is not None and (not isinstance(idempotency_key, str) or not idempotency_key.strip()):
+            raise ValueError("idempotency_key must be a non-empty string")
+
         with self._lock:
-            # 1-3: locked; latest manifest from disk, identity-validated.
             disk = self._sync_manifest()
+            obs, act, done, meta = self._validate_episode(observation, actions, done_type, metadata)
             if idempotency_key is not None:
-                for e in disk["episodes"]:
-                    if e.get("idempotency_key") == idempotency_key: return e["episode_id"]
-            self._recover_files()             # 4: drop interrupted leftovers
-            # 5: validate tensors/metadata before any shared state is touched.
-            obs, act, dt, meta = self._validate_episode(observation, actions, done_type, metadata)
-            # 6: allocate the monotonic index from the manifest (never an
-            # unlocked len() guess); build the candidate without mutating memory.
-            idx = int(disk.get("next_episode_index", len(disk["episodes"]) + 1))
-            entry = {"episode_id": f"episode_{idx:06d}",
-                    "file": f"episodes/episode_{idx:06d}.pt",
-                    "num_steps": obs.shape[0],
-                    "obs_dim": tuple(obs.shape[1:]),
-                    "action_dtype": str(act.dtype).removeprefix("torch."),
-                     "action_dim": tuple(act.shape[1:]),
-                     **meta,
-                     "created_at": self._now()}
+                for entry in disk["episodes"]:
+                    if entry.get("idempotency_key") == idempotency_key:
+                        old = self._load_entry(entry)
+                        same = (torch.equal(old.observations, obs) and torch.equal(old.actions, act)
+                                and torch.equal(old.done_type, done) and old.metadata == meta)
+                        if not same:
+                            raise ValueError("idempotency_key was reused with different content")
+                        return entry["episode_id"]
+
+            index = int(disk.get("next_episode_index", self._next_index(disk)))
+            while True:
+                eid = f"episode_{index:06d}"
+                path = self.episodes_dir / f"{eid}.pt"
+                if not path.exists() and not path.is_symlink():
+                    break
+                index += 1  # A prior interrupted append may have left this file.
+
+            entry = {
+                "episode_id": eid, "file": f"episodes/{eid}.pt",
+                "num_steps": int(obs.shape[0]), "obs_dim": tuple(obs.shape[1:]),
+                "obs_dtype": str(obs.dtype).removeprefix("torch."),
+                "action_dtype": str(act.dtype).removeprefix("torch."),
+                "action_dim": tuple(act.shape[1:]), **meta, "created_at": self._now(),
+            }
             if idempotency_key is not None:
                 entry["idempotency_key"] = idempotency_key
             candidate = dict(disk)
             candidate["episodes"] = [*disk["episodes"], entry]
-            candidate["next_episode_index"] = idx + 1
-            payload = _dump(candidate)        # 7: prove it serialises first
-            # 8-12: publish the episode atomically, then make it durable.
-            path = self.episodes_dir / Path(entry["file"]).name
-            self._save_episode(path, {"observations": obs, "actions": act,
-                                      "done_type": dt})
-            _fsync_dir(self.episodes_dir)
-            # 13-16: publish the manifest + sync its directory. A failure is
-            # AMBIGUOUS (the rename may have completed), so it is resolved
-            # explicitly - never a blind rollback (spec §5).
+            candidate["next_episode_index"] = index + 1
+            serialized = _json_dump(candidate)  # Check metadata serialization before file writes.
+            self._save_episode(path, {"observations": obs, "actions": act, "done_type": done})
             try:
-                _atomic_write_text(self.manifest_path, payload)
-                _fsync_dir(self.demo_root)
+                _atomic_write_text(self.manifest_path, serialized)
             except BaseException as exc:
-                self._resolve_append_commit(candidate, entry, path, exc)
-                return entry["episode_id"]   # committed: the append succeeded
-            self.manifest = candidate         # 17: memory sees it only now
-            return entry["episode_id"]        # 18: lock released by with-block
+                if self._resolve_append_error(eid, path, exc):
+                    if isinstance(exc, (KeyboardInterrupt, SystemExit, GeneratorExit)):
+                        raise
+                    return eid
+                raise  # Keep the unreferenced file for inspection; never delete it blindly.
+            self.manifest = candidate
+            return eid
 
     def list_episodes(self, source: str | None = None,
                       dagger_round: int | None = None) -> list[str]:
         with self._lock:
-            disk = self._sync_manifest()
-        out = []
-        for e in disk["episodes"]:
-            if source is not None and e.get("source") != source: continue
-            if dagger_round is not None and e.get("dagger_round") != dagger_round: continue
-            out.append(e["episode_id"])
-        return out
+            entries = self._sync_manifest()["episodes"]
+            return [e["episode_id"] for e in entries
+                    if (source is None or e.get("source") == source)
+                    and (dagger_round is None or e.get("dagger_round") == dagger_round)]
 
     def get_episode(self, episode_id: str) -> Episode:
         with self._lock:
-            disk = self._sync_manifest()
-            for e in disk["episodes"]:
-                if e["episode_id"] == episode_id:
-                    path = self.episodes_dir / Path(e["file"]).name
-                    if not path.is_file():
-                        raise DemonstrationIntegrityError(
-                            f"manifest references {e['episode_id']} at "
-                            f"{path} but the file is missing")
-                    # the lock is held until the tensors are fully loaded, a
-                    # concurrent overwrite cannot swap them out mid-read.
-                    blob = torch.load(path, map_location="cpu", weights_only=True)
-                    self._check_blob_matches_entry(blob, e, path)
-                    return Episode(episode_id = episode_id,
-                            observations = blob["observations"],
-                            actions = blob["actions"],
-                            done_type = blob["done_type"],
-                            metadata = {k: v for k, v in e.items() if k not in _INTERNAL_KEYS})
-        raise KeyError(f"{episode_id} not in {self.root}  ({len(disk['episodes'])} episodes)")
-
-    @staticmethod
-    def _check_blob_matches_entry(blob: Any, e: dict, path: Path) -> None:
-        """Loaded tensors must agree with their manifest record (spec §12)."""
-        def bad(reason: str) -> None:
-            raise DemonstrationIntegrityError(
-                f"episode file {path} disagrees with its manifest entry "
-                f"{e['episode_id']!r}: {reason}")
-
-        if not isinstance(blob, dict):
-            bad(f"expected a dict of tensors, got {type(blob).__name__}")
-        for k in ("observations", "actions", "done_type"):
-            if k not in blob:
-                bad(f"missing tensor {k!r}")
-        t = e["num_steps"]
-        if tuple(blob["observations"].shape) != (t, *e["obs_dim"]):
-            bad(f"observations shape {tuple(blob['observations'].shape)} != "
-                f"({t}, {tuple(e['obs_dim'])})")
-        if (tuple(blob["actions"].shape[:1]) != (t,)
-                or tuple(blob["actions"].shape[1:]) != tuple(e["action_dim"])):
-            bad(f"actions shape {tuple(blob['actions'].shape)} does not "
-                f"match num_steps={t}, action_dim="
-                f"{tuple(e['action_dim'])}")
-        if (str(blob["actions"].dtype).removeprefix("torch.")
-                != e["action_dtype"]):
-            bad(f"actions dtype {blob['actions'].dtype} != recorded "
-                f"{e['action_dtype']}")
-        if tuple(blob["done_type"].shape) != (t,):
-            bad(f"done_type shape {tuple(blob['done_type'].shape)} != ({t},)")
+            for entry in self._sync_manifest()["episodes"]:
+                if entry["episode_id"] == episode_id: return self._load_entry(entry)
+        raise KeyError(f"{episode_id!r} is not in {self.demo_root}")
 
     def stats(self) -> dict[str, Any]:
         with self._lock:
-            disk = self._sync_manifest()
-        eps = disk["episodes"]
-        return {"episodes": len(eps),
-                "steps": sum(e["num_steps"] for e in eps),
-                "sources": sorted({e.get("source", "?") for e in eps})}
+            episodes = self._sync_manifest()["episodes"]
+            return {"episodes": len(episodes),
+                    "steps": sum(e["num_steps"] for e in episodes),
+                    "sources": sorted({e.get("source", "?") for e in episodes}, key=str)}
 
-    def split_episode_ids(self, val_frac: float = 0.1, seed: int = 0) -> tuple[list[str], list[str]]:
+    def split_episode_ids(self, val_frac: float = 0.1,
+                          seed: int = 0) -> tuple[list[str], list[str]]:
+        if not 0 <= val_frac < 1: raise ValueError("val_frac must be in [0, 1)")
         ids = sorted(self.list_episodes())
-        if len(ids) < 2: return ids, []
-        g = torch.Generator().manual_seed(seed)
-        perm = torch.randperm(len(ids), generator=g).tolist()
-        n_val = max(1, int(round(val_frac * len(ids))))
-        val = sorted(ids[i] for i in perm[:n_val])
-        train = sorted(ids[i] for i in perm[n_val:])
-        return train, val
+        if len(ids) < 2 or val_frac == 0: return ids, []
+        order = torch.randperm(len(ids), generator=torch.Generator().manual_seed(seed)).tolist()
+        n_val = min(len(ids) - 1, max(1, round(val_frac * len(ids))))
+        return sorted(ids[i] for i in order[n_val:]), sorted(ids[i] for i in order[:n_val])
 
     def compute_obs_stats(self, episode_ids: list[str]) -> dict[str, Tensor]:
-        obs = torch.cat([self.get_episode(e).observations for e in  episode_ids])
-        return {"obs_mean": obs.mean(dim=0),
-                "obs_std": obs.std(dim=0, correction=0)}
+        if not episode_ids:
+            raise ValueError("At least one episode ID is required")
+        obs = torch.cat([self.get_episode(e).observations for e in episode_ids]).float()
+        return {"obs_mean": obs.mean(dim=0), "obs_std": obs.std(dim=0, correction=0)}
 
 
 class DemonstrationDataset(Dataset):
-    def __init__(self, store: DemonstrationStore, episode_ids: list[str],
-                 *, normalize: bool = False):
-        if not episode_ids: raise ValueError("DemonstrationDataset: no episodes selected")
-        stored = store.normalize
-        if stored != normalize:
-            raise ValueError(f"normalization mismatch: demonstrations in {store.root}.")
-        obs, act = [], []
-        for eid in episode_ids:
-            ep = store.get_episode(eid)
-            obs.append(ep.observations)
-            act.append(ep.actions)
-        self.obs = torch.cat(obs, dim = 0)
-        self.act = torch.cat(act, dim = 0)
+    """Flatten selected episodes into transitions for ordinary BC."""
 
-    def __len__(self): return len(self.obs)
+    def __init__(self, store: DemonstrationStore, episode_ids: list[str], *,
+                 normalize: bool = False) -> None:
+        if not episode_ids:
+            raise ValueError("DemonstrationDataset: no episodes selected")
+        if store.normalize != bool(normalize):
+            raise ValueError(f"Normalization mismatch: store={store.normalize}, requested={bool(normalize)}")
+        episodes = [store.get_episode(eid) for eid in episode_ids]
+        self.obs = torch.cat([ep.observations for ep in episodes], dim=0)
+        self.act = torch.cat([ep.actions for ep in episodes], dim=0)
 
-    def __getitem__(self, index: int) -> dict:
-        # Keys are bc_loss()'s contract: data["states"], data["actions"].
+    def __len__(self) -> int:
+        return self.obs.shape[0]
+
+    def __getitem__(self, index: int) -> dict[str, Tensor]:
         return {"states": self.obs[index], "actions": self.act[index]}

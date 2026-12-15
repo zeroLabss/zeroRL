@@ -57,3 +57,45 @@ class KeyBufferError(Exception):
         details += f"Please ensure your Buffer is initialized with the key '{self.arg_name}'\n"
         details += f"Current valid keys are: {list(self.data_buffer.keys())}"
         return details
+
+
+class DemonstrationIntegrityError(RuntimeError):
+    """The manifest and the files on disk disagree.
+
+    The manifest is authoritative: an episode it references must exist on disk,
+    and a file it does not reference is never promoted into an episode.
+    """
+
+
+class StoreRecoveryError(DemonstrationIntegrityError):
+    """An overwrite transaction could not be resolved safely.
+
+    Every artifact is preserved exactly as found: recovery never guesses,
+    never overwrites an unexpected live store and never deletes the last
+    known valid copy (spec section 6).
+    """
+
+
+class LegacyMigrationRequiredError(DemonstrationIntegrityError):
+    """The store's manifest carries no ``protocol_version``: it was written
+    by the legacy writer protocol, which the new interprocess lock CANNOT
+    fence (an old writer would keep publishing without taking it).
+
+    Stop every legacy writer against this store, then run the explicit
+    ``DemonstrationStore.migrate(...)`` procedure. Nothing is changed until
+    that succeeds.
+    """
+
+
+class CommitOutcomeUnknownError(RuntimeError):
+    """The manifest publish raised and it cannot be determined whether the
+    episode was committed (spec section 5).
+
+    Nothing was deleted: the episode file and all transaction artifacts are
+    preserved. Reopen the store to reconcile, or retry the append with the
+    same ``idempotency_key`` once the manifest is readable again.
+    """
+
+
+class StoreIdentityError(RuntimeError):
+    """This handle was opened on a store that has since been replaced."""

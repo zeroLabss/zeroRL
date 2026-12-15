@@ -304,8 +304,7 @@ class BaseTrain:
                 self.agent,
                 onnx_path,
                 example_obs=example,
-                normalizer=self.normalizer,
-            )
+                normalizer=self.normalizer)
 
     def try_agent(self, iterations: int = 1, gif_path: str | None = None):
         """Evaluate the agent and save a GIF."""

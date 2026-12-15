@@ -92,7 +92,7 @@ class NormMinMax:
         self.low = low.to(device)
         self.high = high.to(device)
         self.scale = 1.0 / (self.high - self.low + 1e-8)
-    
+
     @fast_compile
     def normalize(self, x: Tensor):
         """Normalize observations using min-max scaling."""

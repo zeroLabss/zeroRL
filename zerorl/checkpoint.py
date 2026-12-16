@@ -1,7 +1,7 @@
 import os, random, tempfile
 import numpy as np
 import torch
-from typing import Any
+from typing import Any, cast
 from zerorl.processing import NormMeanStd
 from zerorl.helpers.agent import BaseAgent
 from torch.optim import Optimizer
@@ -10,11 +10,18 @@ from zerorl.errors import CheckpointError
 
 
 FORMAT_VERSION = 2
+LegacyRngState = tuple[str, np.ndarray, int, int, float]
 
 def capture_rng() -> dict:
+    np_s = cast(LegacyRngState, np.random.get_state())
     state = {"torch": torch.get_rng_state(),
              "python": random.getstate(),
-             "numpy": np.random.get_state()}
+             "numpy": {
+                 "bit_generator": np_s[0],
+                 "keys": [int(k) for k in np_s[1]],
+                 "pos": int(np_s[2]),
+                 "has_gauss": int(np_s[3]),
+                 "cached_gaussian": float(np_s[4])}}
     if torch.cuda.is_available():
         state["cuda"] = torch.cuda.get_rng_state_all()
     return state

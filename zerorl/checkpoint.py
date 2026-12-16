@@ -29,7 +29,9 @@ def capture_rng() -> dict:
 def restore_rng(state: dict):
     torch.set_rng_state(state["torch"].cpu())
     random.setstate(state["python"])
-    np.random.set_state(state["numpy"])
+    n = state["numpy"]
+    np.random.set_state((n["bit_generator"], n["keys"], n["pos"],
+                         n["has_gauss"], n["cached_gaussian"]))
     if "cuda" in state and torch.cuda.is_available():
         torch.cuda.set_rng_state_all(state["cuda"])
 
@@ -50,7 +52,8 @@ def save_train_checkpoint(path: str, *, agent: BaseAgent, optimizer: Optimizer,
                           rollout_state: dict, seed_base: Any | list[int], extra: dict | None = None):
     bundle = {"format_version": FORMAT_VERSION,
               "model_class": type(agent).__name__,
-              "agent_state_dict": normalizer.state_dict() if normalizer else None,
+              "agent_state_dict": agent.state_dict(),
+              "normalizer_state_dict": normalizer.state_dict() if normalizer else None,
               "optimizer_state_dict": optimizer.state_dict(),
               "scheduler_state_dict": scheduler.state_dict(),
               "step": step,
@@ -65,13 +68,13 @@ def load_train_checkpoint(path: str, *, agent: BaseAgent, optimizer: Optimizer,
                           scheduler: LambdaLR, normalizer: NormMeanStd | None = None,
                           map_location="cpu"):
     bundle = torch.load(path, map_location=map_location)
-    if bundle.get("model_class") != type(agent).__name__():
+    if bundle.get("model_class") != type(agent).__name__:
         raise CheckpointError(f"checkpoint trained with {bundle.get('model_class')}, "
                               f"got {type(agent).__name__}")
     agent.load_state_dict(bundle["agent_state_dict"])
     if normalizer is not None and bundle.get("normalizer_state_dict") is not None:
         normalizer.load_state_dict(bundle["normalizer_state_dict"])
-    optimizer.load_state_dict(bundle["optimiser_state_dict"])
+    optimizer.load_state_dict(bundle["optimizer_state_dict"])
     if scheduler is not None and bundle.get("scheduler_state_dict") is not None:
         scheduler.load_state_dict(bundle["scheduler_state_dict"])
     if bundle.get("rng"):

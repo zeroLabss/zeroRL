@@ -55,7 +55,7 @@ def create_logger(config: TrainConfig, algo_config: AlgoConfig, *,
                 clean_metrics[k] = float(v)
 
         if use_wandb:
-            wandb.log(clean_metrics, step=step)
+            wandb.log(clean_metrics, step= start_step + step)
 
         if use_tb:
             for key, value in clean_metrics.items():

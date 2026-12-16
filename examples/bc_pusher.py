@@ -30,6 +30,7 @@ from zerorl.algorithms.bc.bc import bc_func
 from zerorl.algorithms.ppo import easy_train_ppo
 from zerorl.config import AlgoConfig, TrainConfig
 from zerorl.helpers.factory import ActorCriticAgent
+from zerorl.logger import create_logger
 from zerorl.demonstration import (
     ActionSpec,
     DemonstrationDataset,
@@ -107,6 +108,8 @@ collect_expert_demos(
 print(f"[2/4] done: {store.stats()}", flush=True)
 
 # ---- Phase 3: BC, then DAgger rounds --------------------------------
+total_epochs = 0
+log = create_logger(cfg, algo_cfg, use_wandb=True)
 set_seed(SEED + 1, 1)
 student = ActorCriticAgent(obs_n, act_n, is_discrete, hidden_dim=64).to(cfg.device)
 bc_cfg = AlgoConfig(lr=1e-3, epochs=20)  # bc_func reads epochs only
@@ -115,9 +118,12 @@ opt = torch.optim.Adam(student.parameters(), lr=bc_cfg.lr)
 def fit(ids: list[str]) -> float:
     # normalize=True must repeat the store's declaration: the student
     # trains on exactly the scale the expert acted on.
+    global total_epochs
     ds = DemonstrationDataset(store, ids, normalize=normalizer is not None)
     dl = DataLoader(ds, batch_size=algo_cfg.batch_size, shuffle=True)
-    return float(bc_func(student, opt, bc_cfg, dl)["loss"])
+    loss = float(bc_func(student, opt, bc_cfg, dl, log=log, step_offset=total_epochs)["loss"])
+    total_epochs += bc_cfg.epochs
+    return loss
 
 seed_ids = store.list_episodes(source="ppo_expert")
 print(f"[3/4] BC round 0 on {len(seed_ids)} expert episodes", flush=True)
@@ -144,5 +150,6 @@ for name, ag in (("expert", expert), ("bc-only", bc_only),
     print(f"  {name:12s} {r['mean']:9.1f} +- {r['std']:.1f}  "
           f"returns={['%.1f' % x for x in r['returns']]}", flush=True)
 
+log.close()
 trainer.try_agent(gif_path = "./expert")
 try_agent(ENV, student, cfg, gif_path = "./student.gif")

@@ -109,7 +109,7 @@ print(f"[2/4] done: {store.stats()}", flush=True)
 
 # ---- Phase 3: BC, then DAgger rounds --------------------------------
 total_epochs = 0
-log = create_logger(cfg, algo_cfg, use_wandb=True)
+log = create_logger(cfg, algo_cfg, use_wandb=USE_WANDB)
 set_seed(SEED + 1, 1)
 student = ActorCriticAgent(obs_n, act_n, is_discrete, hidden_dim=64).to(cfg.device)
 bc_cfg = AlgoConfig(lr=1e-4, epochs=50)  # bc_func reads epochs only

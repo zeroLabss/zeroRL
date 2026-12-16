@@ -24,6 +24,7 @@ from zerorl.deploy import export_to_onnx
 from zerorl.processing import NormMeanStd
 from zerorl.errors import EmptyBufferError, assert_agent_contract
 from zerorl.logger import PhaseProfiler, PhaseMetrics, create_logger
+from zerorl.checkpoint import load_train_checkpoint, save_train_checkpoint
 from zerorl.functions import (
         vectorize_env,
         processing_state,
@@ -217,7 +218,8 @@ class BaseTrain:
         use_wandb: bool = False,
         use_tb: bool = False,
         export_onnx: bool = False,
-    ):
+        resume_file: str| None = None,
+        save_every: int = 10):
         """Run the full training loop.
 
         Repeats rollout -> update_weights -> log -> clear for num_update steps.
@@ -231,11 +233,23 @@ class BaseTrain:
         is_profile = self.config.profile
         is_cuda = True if str(self.device).startswith("cuda") else False
         profiler = PhaseProfiler(self.config, is_cuda = is_cuda)
+
+        start_step, resume_bundle = 0, None
+        resume_file_path = f"{self.config.model_save_path}/{resume_file}.pt"
+        if resume_file is not None and Path(resume_file_path).exists():
+            resume_bundle = load_train_checkpoint(resume_file_path, agent = self.agent, optimizer = self.optimizer,
+                                                  scheduler = self.scheduler, normalizer = self.normalizer)
+            start_step = resume_bundle["step"]
+            rs = resume_bundle.get("rollout_state") or {}
+            self.state = rs.get("state", Tensor()).to(self.device)
+            self.current_episode_reward = rs.get("current_episode_reward")
+            self.episode_rewards = rs.get("episode_rewards", [])
+
         log = create_logger(self.config, self.algo_config, use_wandb=use_wandb, use_tb=use_tb)
         state, _ = self.env.reset(seed = self.seeds)
         self.state = torch.as_tensor(state, dtype=torch.float32, device=self.config.device)
 
-        for step in tqdm(range(self.config.num_update)):
+        for step in tqdm(range(start_step, self.config.num_update)):
             if is_profile: profiler.start_phase()
 
             with profiler.track("rollout") if is_profile else contextlib.nullcontext():
@@ -254,7 +268,6 @@ class BaseTrain:
                                 scheduler = self.scheduler,
                                 optimizer = self.optimizer,
                                 algo_config = self.algo_config)
-
 
             if self.debug:
                 weights_after = self.agent.state_dict()
@@ -287,6 +300,13 @@ class BaseTrain:
             for k, v in losses.items(): metrics[f"train/{k}"] = v
             log(metrics, step)
             self.buffer.clear()
+            if resume_file is not None and save_every > 0 and (step+1) % save_every == 0:
+                rollout_state = {"state": self.state,
+                                "current_episode_reward": self.current_episode_reward,
+                                "episode_rewards": self.episode_rewards}
+                save_train_checkpoint(resume_file_path, agent = self.agent, optimizer = self.optimizer,
+                                      scheduler = self.scheduler, step = step, normalizer = self.normalizer,
+                                      rollout_state = rollout_state, seed_base = self.seeds)
 
         self.env.close()
         log.close()

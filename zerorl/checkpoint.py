@@ -1,7 +1,7 @@
 import os, random, tempfile
 import numpy as np
 import torch
-from typing import Any, cast
+from typing import Any, cast, Callable
 from zerorl.processing import NormMeanStd
 from zerorl.helpers.agent import BaseAgent
 from torch.optim import Optimizer
@@ -49,7 +49,7 @@ def _atomic_save(bundle: dict, path: str):
 
 def save_train_checkpoint(path: str, *, agent: BaseAgent, optimizer: Optimizer,
                           scheduler: LambdaLR, step: int, normalizer: NormMeanStd | None = None,
-                          rollout_state: dict, seed_base: Any | list[int], extra: dict | None = None):
+                          rollout_state: dict, seed_base: Any | list[int], logger: Callable, extra: dict | None = None):
     bundle = {"format_version": FORMAT_VERSION,
               "model_class": type(agent).__name__,
               "agent_state_dict": agent.state_dict(),
@@ -60,7 +60,11 @@ def save_train_checkpoint(path: str, *, agent: BaseAgent, optimizer: Optimizer,
               "rollout_state": rollout_state,
               "rng": capture_rng(),
               "seed_base": seed_base,
+              "logger":{
+                    "wandb_run_id": logger.wandb_run_id,
+                    "tb_logdir": logger.tb_logdir},
               "extra": extra or {}}
+
     _atomic_save(bundle, path)
 
 

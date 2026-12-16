@@ -21,19 +21,26 @@ except ImportError:
     SummaryWriter = None #type: ignore
 
 
-def create_logger(config: TrainConfig, algo_config: AlgoConfig, *, use_wandb:bool = False, use_tb:bool = False) -> Callable:
+def create_logger(config: TrainConfig, algo_config: AlgoConfig, *,
+                  use_wandb:bool = False, use_tb:bool = False,
+                  wandb_run_id: str | None = None, tb_logdir: str | None = None,
+                  start_step:int = 0) -> Callable:
     """Create a logging closure for wandb/tensorboard."""
     if use_wandb:
         if wandb is None:
             raise ImportError("`Wandb` is not installed. Install it with: pip install wandb")
-        wandb.init(project=config.project_name,
-                       config={"Train Configs": config.__dict__,
-                               "Hyper Parameters": algo_config.__dict__})
+        wandb_run = wandb.init(project=config.project_name,
+                   config={"Train Configs": config.__dict__,
+                           "Hyper Parameters": algo_config.__dict__},
+                   id = wandb_run_id,
+                   resume = "allow")
+        wandb_run_id = wandb_run.id
+
     if use_tb:
         if SummaryWriter is None:
             raise ImportError("`TensorBoard` is not installed. Install it with: pip install tensorboard")
-        tb_log_dir = os.path.join(config.model_save_path, f"tensorboard_{config.model_name}")
-        tb_writer = SummaryWriter(tb_log_dir)
+        tb_logdir = os.path.join(config.model_save_path, f"tensorboard_{config.model_name}") if tb_logdir is None else tb_logdir
+        tb_writer = SummaryWriter(log_dir=tb_logdir, purge_step=start_step)
 
 
     def log(metrics:dict, step:int):
@@ -65,6 +72,8 @@ def create_logger(config: TrainConfig, algo_config: AlgoConfig, *, use_wandb:boo
         if use_tb: tb_writer.close()
 
     log.close = close
+    log.wandb_run_id = wandb_run_id
+    log.tb_logdir = tb_logdir
     return log
 
 

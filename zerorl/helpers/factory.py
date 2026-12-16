@@ -148,7 +148,6 @@ class ActorCriticAgent(BaseAgent):
 
         self._orthogonal_init()
 
-
     def _init_layer(self, layer: nn.Linear | nn.Conv2d, gain: float):
         nn.init.orthogonal_(layer.weight, gain=gain)
         if layer.bias is not None: nn.init.constant_(layer.bias, 0.0)

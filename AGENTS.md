@@ -14,19 +14,22 @@ via `gym.make`. `mujoco` is a core dep.
 - `uv sync --all-extras --dev` # uv-managed, hatchling build; no .python-version (requires-python >=3.11)
 - `ruff check zerorl/ tests/` # Pyflakes rules only (select=["F"])
 - `mypy zerorl/` # NOT strict: disables operator/attr-defined/call-arg/override; library only
-- `CUDA_VISIBLE_DEVICES="" uv run pytest tests/` # full suite — prefix mandatory, see below
-- `CUDA_VISIBLE_DEVICES="" uv run pytest tests/test_train.py::TestClass::test_name` # single test
+- `uv run pytest tests/` # full suite. This dev box is an RTX 4080; leave the GPU visible
+- `uv run pytest tests/test_train.py::TestClass::test_name` # single test
 - `.pre-commit-config.yaml` exists: ruff + mypy via `uv run` (always_run)
 - CI: `.github/workflows/test.yml` — CPU matrix py3.11–3.13 (`pytest -m "not gpu" --cov=zerorl`),
   GPU job on a self-hosted **Jetson Thor** runner (`pytest -m "gpu"`); plus `security.yml` (SBOM)
 
 ## GPU on this dev box
 
-- This box has a old Nvidia GPU like sm_61 + torch 2.13+cu130: `torch.cuda.is_available()` returns
-  True but sm_61 kernels are missing → CUDA ops crash. ALWAYS prefix test/benchmark/example
-  runs with `CUDA_VISIBLE_DEVICES=""`. GPU CI runs on the separate Jetson Thor runner.
-- `@pytest.mark.gpu` does NOT auto-skip; the `device` fixture falls back to CPU when CUDA
-  is unavailable, so the whole suite runs CPU-only with the prefix.
+- NVIDIA GeForce RTX 4080 Laptop, 12 GB, sm_89. Driver CUDA 13.x runs the
+  torch 2.13 cu130 wheel: `torch.cuda.is_available()` is true and CUDA matmul
+  works. Do not set `CUDA_VISIBLE_DEVICES=""` on this machine.
+- The Windows wheel on PyPI is CPU-only. `pyproject.toml` sends Windows torch
+  to the cu130 index, so `uv sync` installs a CUDA build (currently
+  2.14.1+cu130). Linux stays on the PyPI wheel. Do not remove that source.
+- GPU CI stays on the Jetson Thor runner (`pytest -m "gpu"`). `@pytest.mark.gpu`
+  does not auto-skip; the `device` fixture uses CPU when CUDA is unavailable.
 
 ## Architecture contracts (not obvious from filenames)
 
@@ -68,8 +71,8 @@ config, algo_config, *, seed=22, ...)` — env first. Import from full module pa
 - README quickstart may be stale. Copy working code from `examples/` (pendulum.py,
   immediate_mode.py, point_mass.py, reacher_mujoco.py) or tests.
 - `benchmarks/scalability/` is a THREE-framework benchmark (zeroRL vs SB3 vs TorchRL)
-  on CPU (deliberate: the dev-box GTX 1050 Ti sm_61 crashes on CUDA with
-  torch 2.13+cu130 — prefix runs with `CUDA_VISIBLE_DEVICES=""`). Experiments:
+  on CPU (the protocol is a CPU throughput comparison; this box's RTX 4080
+  can run CUDA, but these numbers stay CPU-only). Experiments:
   A = env scaling (N=1..16, sync, warmup 16k excluded + measure 100k transitions,
   5 reps), B = worker scaling (N=8, W=1..8, `MultiSyncCollector`; zeroRL sync-only,
   SB3 W∈{1,N}), C/D = PPO training protocols (fixed 2048 steps/env vs fixed global

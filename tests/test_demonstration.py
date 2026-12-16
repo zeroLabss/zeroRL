@@ -582,10 +582,18 @@ def test_opening_store_never_adopts_prefixed_sibling(tmp_path: Path) -> None:
 
 # --- Spec §4/§9H: unsafe symlink configurations are rejected ----------------
 
+def _symlink(src: Path, dst: Path) -> None:
+    """Create a symlink, or skip when the OS denies it (Windows without the privilege)."""
+    try:
+        os.symlink(src, dst)
+    except OSError as exc:
+        pytest.skip(f"symlinks unavailable on this platform: {exc}")
+
+
 def test_symlinked_store_dir_rejected(tmp_path: Path) -> None:
     src = _store(tmp_path, "src")
     src.add_episode(torch.full((5, 3), 7.0), torch.zeros(5, 2))
-    os.symlink(tmp_path / "src", tmp_path / "demoA")
+    _symlink(tmp_path / "src", tmp_path / "demoA")
 
     with pytest.raises(demonstration.DemonstrationIntegrityError):
         _store(tmp_path, "demoA")
@@ -598,7 +606,7 @@ def test_symlinked_manifest_rejected(tmp_path: Path) -> None:
     ext = tmp_path / "external.json"
     ext.write_text((tmp_path / "demoA" / "manifest.json").read_text())
     (tmp_path / "demoA" / "manifest.json").unlink()
-    os.symlink(ext, tmp_path / "demoA" / "manifest.json")
+    _symlink(ext, tmp_path / "demoA" / "manifest.json")
 
     with pytest.raises(demonstration.DemonstrationIntegrityError):
         _store(tmp_path, "demoA")
@@ -612,7 +620,7 @@ def test_symlinked_episodes_dir_rejected(tmp_path: Path) -> None:
     shutil.move(str(tmp_path / "demoA" / "episodes" / "episode_000001.pt"),
                 ext / "episode_000001.pt")
     shutil.rmtree(tmp_path / "demoA" / "episodes")
-    os.symlink(ext, tmp_path / "demoA" / "episodes")
+    _symlink(ext, tmp_path / "demoA" / "episodes")
 
     with pytest.raises(demonstration.DemonstrationIntegrityError):
         _store(tmp_path, "demoA")
@@ -836,7 +844,9 @@ def test_get_episode_unknown_id_raises_keyerror(tmp_path: Path) -> None:
     s.add_episode(torch.zeros(4, 3), torch.zeros(4, 2))
     with pytest.raises(KeyError) as e:
         s.get_episode("episode_999999")
-    assert "episode_999999" in str(e.value) and str(s.demo_root) in str(e.value)
+    # KeyError stringifies via repr, which escapes backslashes on Windows.
+    message = e.value.args[0]
+    assert "episode_999999" in message and str(s.demo_root) in message
 
 
 def test_legacy_manifest_adopted_on_open(tmp_path: Path) -> None:

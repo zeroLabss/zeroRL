@@ -50,7 +50,7 @@ DEMO_ROOT = ".checkpoints/bc_demos"
 EVAL_SEEDS = [0, 1, 2, 3, 4]
 SEED = 22
 DAGGER_ROUNDS = 3
-EPISODES = 20
+EPISODES = 80
 
 # W&B is explicitly opt-in (spec §11): no config or metrics leave the machine
 # unless the user sets ZERORL_USE_WANDB=1. If they do and the optional
@@ -112,7 +112,7 @@ total_epochs = 0
 log = create_logger(cfg, algo_cfg, use_wandb=True)
 set_seed(SEED + 1, 1)
 student = ActorCriticAgent(obs_n, act_n, is_discrete, hidden_dim=64).to(cfg.device)
-bc_cfg = AlgoConfig(lr=1e-3, epochs=20)  # bc_func reads epochs only
+bc_cfg = AlgoConfig(lr=1e-4, epochs=50)  # bc_func reads epochs only
 opt = torch.optim.Adam(student.parameters(), lr=bc_cfg.lr)
 
 def fit(ids: list[str]) -> float:

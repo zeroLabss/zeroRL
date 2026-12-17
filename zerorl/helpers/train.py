@@ -24,6 +24,7 @@ from zerorl.deploy import export_to_onnx
 from zerorl.processing import NormMeanStd
 from zerorl.errors import EmptyBufferError, assert_agent_contract
 from zerorl.logger import PhaseProfiler, PhaseMetrics, create_logger
+from zerorl.checkpoint import load_train_checkpoint, save_train_checkpoint
 from zerorl.functions import (
         vectorize_env,
         processing_state,
@@ -217,7 +218,8 @@ class BaseTrain:
         use_wandb: bool = False,
         use_tb: bool = False,
         export_onnx: bool = False,
-    ):
+        resume_file: str| None = None,
+        save_every: int = 10):
         """Run the full training loop.
 
         Repeats rollout -> update_weights -> log -> clear for num_update steps.
@@ -227,15 +229,40 @@ class BaseTrain:
             use_wandb: Whether to log to Weights & Biases.
             use_tb: Whether to log to TensorBoard.
             export_onnx: Whether to export a deterministic ONNX policy after training.
+            resume_file: Basename (no .pt) of a checkpoint in model_save_path; when the
+                file exists, training resumes at the update AFTER the saved step.
+            save_every: Save a resume checkpoint every N updates when resume_file is set
+                (<=0 disables periodic saving).
         """
         is_profile = self.config.profile
         is_cuda = True if str(self.device).startswith("cuda") else False
         profiler = PhaseProfiler(self.config, is_cuda = is_cuda)
-        log = create_logger(self.config, self.algo_config, use_wandb=use_wandb, use_tb=use_tb)
+
+        start_step, resume_bundle, logger_meta = 0, None, {"wandb_run_id": None, "tb_logdir": None}
+        resume_file_path = f"{self.config.model_save_path}/{resume_file}.pt"
+        if resume_file is not None and Path(resume_file_path).exists():
+            resume_bundle = load_train_checkpoint(resume_file_path, agent = self.agent, optimizer = self.optimizer,
+                                                  scheduler = self.scheduler, normalizer = self.normalizer)
+            # bundle["step"] is the last COMPLETED update: resume at the NEXT one,
+            # otherwise range(start_step, ...) re-runs the saved update.
+            start_step = resume_bundle["step"] + 1
+            # pre-"logger" bundles have no key: keep the None defaults
+            logger_meta = resume_bundle.get("logger") or logger_meta
+            rs = resume_bundle.get("rollout_state") or {}
+            self.state = rs.get("state", Tensor()).to(self.device)
+            cer = rs.get("current_episode_reward")
+            # rollout_state tensors load on CPU (map_location="cpu"): move to device
+            self.current_episode_reward = cer.to(self.device) if cer is not None else None
+            self.episode_rewards = rs.get("episode_rewards", [])
+
+        log = create_logger(self.config, self.algo_config,
+                            use_wandb=use_wandb, use_tb=use_tb,
+                            wandb_run_id=logger_meta.get("wandb_run_id"),
+                            tb_logdir=logger_meta.get("tb_logdir"), start_step=start_step)
         state, _ = self.env.reset(seed = self.seeds)
         self.state = torch.as_tensor(state, dtype=torch.float32, device=self.config.device)
 
-        for step in tqdm(range(self.config.num_update)):
+        for step in tqdm(range(start_step, self.config.num_update)):
             if is_profile: profiler.start_phase()
 
             with profiler.track("rollout") if is_profile else contextlib.nullcontext():
@@ -254,7 +281,6 @@ class BaseTrain:
                                 scheduler = self.scheduler,
                                 optimizer = self.optimizer,
                                 algo_config = self.algo_config)
-
 
             if self.debug:
                 weights_after = self.agent.state_dict()
@@ -287,6 +313,14 @@ class BaseTrain:
             for k, v in losses.items(): metrics[f"train/{k}"] = v
             log(metrics, step)
             self.buffer.clear()
+            if resume_file is not None and save_every > 0 and (step+1) % save_every == 0:
+                rollout_state = {"state": self.state,
+                                "current_episode_reward": self.current_episode_reward,
+                                "episode_rewards": self.episode_rewards}
+                save_train_checkpoint(resume_file_path, agent=self.agent, optimizer=self.optimizer,
+                                      scheduler=self.scheduler, step=step, normalizer=self.normalizer,
+                                      rollout_state=rollout_state, seed_base=self.seeds,
+                                      logger=log)
 
         self.env.close()
         log.close()

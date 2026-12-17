@@ -248,7 +248,7 @@ class BaseTrain:
 
         log = create_logger(self.config, self.algo_config,
                             use_wandb=use_wandb, use_tb=use_tb,
-                            wandb_run_id=logger_meta["wandb_run_id"],
+                            wandb_run_id=logger_meta.get("wandb_run_id"),
                             tb_logdir=logger_meta.get("tb_logdir"), start_step=start_step)
         state, _ = self.env.reset(seed = self.seeds)
         self.state = torch.as_tensor(state, dtype=torch.float32, device=self.config.device)

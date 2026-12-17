@@ -152,3 +152,23 @@ def test_bundle_persists_logger_identity(tmp_path: Path) -> None:
                                    scheduler=sched)
     assert bundle["logger"] == {"wandb_run_id": "run-abc123",
                                 "tb_logdir": "/tmp/tb-resume-run"}
+
+
+def test_load_rejects_incompatible_format_version(tmp_path: Path) -> None:
+    """Version guard fires before any state is loaded: a wrong or missing
+    format_version must raise instead of silently misreading the bundle."""
+    agent, opt, sched, _ = _make()
+    path = tmp_path / "ck.pt"
+    save_train_checkpoint(str(path), agent=agent, optimizer=opt, scheduler=sched,
+                          step=1, logger=_LOG, rollout_state={}, seed_base=0)
+    bundle = torch.load(str(path), map_location="cpu")
+
+    bundle["format_version"] = 999
+    torch.save(bundle, str(path))
+    with pytest.raises(CheckpointError, match="format_version"):
+        load_train_checkpoint(str(path), agent=agent, optimizer=opt, scheduler=sched)
+
+    del bundle["format_version"]
+    torch.save(bundle, str(path))
+    with pytest.raises(CheckpointError, match="format_version"):
+        load_train_checkpoint(str(path), agent=agent, optimizer=opt, scheduler=sched)

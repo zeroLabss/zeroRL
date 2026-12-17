@@ -11,5 +11,5 @@ config = TrainConfig(
 algo_config = AlgoConfig(value_coef = 0.2, ent_coef=0.0)
 
 trainer = easy_train_ppo("Pendulum-v1", config, algo_config)
-trainer.train(use_wandb=True, resume_file="pendulum_check", save_every=10)
+trainer.train(use_wandb=True, resume_file="pendulum_check", save_every=2)
 trainer.try_agent()

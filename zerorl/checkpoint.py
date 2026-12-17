@@ -72,6 +72,9 @@ def load_train_checkpoint(path: str, *, agent: BaseAgent, optimizer: Optimizer,
                           scheduler: LambdaLR, normalizer: NormMeanStd | None = None,
                           map_location="cpu"):
     bundle = torch.load(path, map_location=map_location)
+    if bundle.get("format_version") != FORMAT_VERSION:
+        raise CheckpointError(f"checkpoint format_version={bundle.get('format_version')}, "
+                              f"expected {FORMAT_VERSION}; incompatible checkpoint")
     if bundle.get("model_class") != type(agent).__name__:
         raise CheckpointError(f"checkpoint trained with {bundle.get('model_class')}, "
                               f"got {type(agent).__name__}")

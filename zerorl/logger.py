@@ -46,7 +46,7 @@ def create_logger(config: TrainConfig, algo_config: AlgoConfig, *,
             raise ImportError("`TensorBoard` is not installed. Install it with: pip install tensorboard")
         tb_logdir = os.path.join(config.model_save_path, f"tensorboard_{config.model_name}") if tb_logdir is None else tb_logdir
         tb_writer = SummaryWriter(log_dir=tb_logdir, purge_step=start_step if start_step > 0 else None)
-    
+
 
     def log(metrics:dict, step:int):
         """Convert metrics to floats and forward them to enabled backends."""

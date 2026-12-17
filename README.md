@@ -68,6 +68,8 @@ trainer.train(save_model=True, export_onnx=True)  # writes model_path with .onnx
 
 Requires `zerorl[deploy]` (also pins `torch>=2.5` for the dynamo ONNX exporter). The graph inputs `obs` and outputs `action`. Batch size is dynamic by default (`dynamic_batch=True`). Continuous factory agents set `onnx_mean_is_logits=True`. For exotic continuous policies, implement `deterministic_mean(logits)` (preferred) or rely on the legacy-exporter fallback via `Distribution.mean`.
 
+See [examples/onnx_export.py](examples/onnx_export.py) for a full CartPole train → ONNX → onnxruntime round-trip.
+
 ## Choose Your Level of Control
 
 zeroRL exposes the same training stack at different levels of abstraction.

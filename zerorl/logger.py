@@ -26,26 +26,30 @@ def create_logger(config: TrainConfig, algo_config: AlgoConfig, *,
                   wandb_run_id: str | None = None, tb_logdir: str | None = None,
                   start_step:int = 0) -> Callable:
     """Create a logging closure for wandb/tensorboard."""
+    wandb_floor = -1
     if use_wandb:
         if wandb is None:
             raise ImportError("`Wandb` is not installed. Install it with: pip install wandb")
         wandb_run = wandb.init(project=config.project_name,
                    config={"Train Configs": config.__dict__,
                            "Hyper Parameters": algo_config.__dict__},
-                   id = wandb_run_id,
-                   resume = "allow")
+                   id = wandb_run_id, resume = "allow")
         wandb_run_id = wandb_run.id
+    if wandb_run_id is not None:
+        try:
+            wandb_floor = int(list(wandb_run.scan_history(key=["_step"]))[-1]["_step"])
+        except Exception:
+            pass
 
     if use_tb:
         if SummaryWriter is None:
             raise ImportError("`TensorBoard` is not installed. Install it with: pip install tensorboard")
         tb_logdir = os.path.join(config.model_save_path, f"tensorboard_{config.model_name}") if tb_logdir is None else tb_logdir
-        tb_writer = SummaryWriter(log_dir=tb_logdir, purge_step=start_step)
+        tb_writer = SummaryWriter(log_dir=tb_logdir, purge_step=start_step if start_step > 0 else None)
 
 
     def log(metrics:dict, step:int):
         """Convert metrics to floats and forward them to enabled backends."""
-        nonlocal use_wandb
         clean_metrics: dict[str, float] = {}
         for k, v in metrics.items():
             if isinstance(v, Tensor):
@@ -54,7 +58,7 @@ def create_logger(config: TrainConfig, algo_config: AlgoConfig, *,
             else:
                 clean_metrics[k] = float(v)
 
-        if use_wandb:
+        if use_wandb and step > wandb_floor:
             # `step` is the GLOBAL update index (train() loops from start_step);
             # offsetting again would jump a resumed run to 2*start_step.
             wandb.log(clean_metrics, step=step)

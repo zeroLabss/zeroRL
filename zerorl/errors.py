@@ -58,6 +58,9 @@ class KeyBufferError(Exception):
         details += f"Current valid keys are: {list(self.data_buffer.keys())}"
         return details
 
+class CheckpointError(Exception):
+    """Raised when the model type is not same."""
+
 
 class DemonstrationIntegrityError(RuntimeError):
     """The manifest and the files on disk disagree.

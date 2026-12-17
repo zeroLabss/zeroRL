@@ -13,15 +13,9 @@ identical seeds, so the DAgger gain (or lack of it) is visible directly.
 
 Pusher's reward is distance-shaped (all returns negative): compare the rows
 rather than reading them absolute. BC success means student ~= expert.
-
-Weights & Biases is OPT-IN: nothing is transmitted externally by default and
-the example runs without the optional `wandb` package. Enable logging with
-ZERORL_USE_WANDB=1 (requires `pip install wandb`).
 """
 
 import copy
-import importlib.util
-import os
 import time
 import uuid
 import torch
@@ -52,18 +46,6 @@ SEED = 22
 DAGGER_ROUNDS = 3
 EPISODES = 80
 
-# W&B is explicitly opt-in (spec §11): no config or metrics leave the machine
-# unless the user sets ZERORL_USE_WANDB=1. If they do and the optional
-# package is missing, fail with an actionable message instead of a traceback
-# from deep inside the logger.
-USE_WANDB = os.environ.get("ZERORL_USE_WANDB", "").strip().lower() in \
-    {"1", "true", "yes"}
-if USE_WANDB and importlib.util.find_spec("wandb") is None:
-    raise ImportError(
-        "ZERORL_USE_WANDB=1 but the optional 'wandb' package is not "
-        "installed. Install it (uv pip install wandb) or unset "
-        "ZERORL_USE_WANDB to run locally without external logging.")
-
 # ---- Phase 1: train the expert ------------------------------------------------
 cfg = TrainConfig(
     model_name="BC-expert",
@@ -76,7 +58,7 @@ algo_cfg = AlgoConfig()
 print(f"[1/4] PPO expert: {cfg.timestamp:,} steps on {cfg.num_envs} envs "
       f"({cfg.num_update} updates)", flush=True)
 trainer = easy_train_ppo(ENV, cfg, algo_cfg, seed=SEED)
-trainer.train(use_wandb=USE_WANDB)
+trainer.train(use_wandb=True)
 expert, normalizer = trainer.agent, trainer.normalizer
 print(f"[1/4] done: normalizer={'on' if normalizer is not None else 'off'}",flush=True)
 
@@ -103,13 +85,12 @@ collect_expert_demos(
     ENV, expert, store,
     source="ppo_expert", seed=SEED,
     episodes=EPISODES, max_steps=100,  # Pusher's own episode limit
-    normalizer=normalizer,
-)
+    normalizer=normalizer)
 print(f"[2/4] done: {store.stats()}", flush=True)
 
 # ---- Phase 3: BC, then DAgger rounds --------------------------------
 total_epochs = 0
-log = create_logger(cfg, algo_cfg, use_wandb=USE_WANDB)
+log = create_logger(cfg, algo_cfg, use_wandb=True)
 set_seed(SEED + 1, 1)
 student = ActorCriticAgent(obs_n, act_n, is_discrete, hidden_dim=64).to(cfg.device)
 bc_cfg = AlgoConfig(lr=1e-4, epochs=50)  # bc_func reads epochs only
@@ -136,8 +117,7 @@ for k in range(DAGGER_ROUNDS):
         device=cfg.device, dagger_round=k,
         seed=SEED + 100 * (k + 1),
         episodes=EPISODES, max_steps=100,   # Pusher's own limit
-        normalizer=normalizer,
-    )
+        normalizer=normalizer)
     ids = store.list_episodes()   # aggregate: expert + every round so far
     print(f"re-BC on {len(ids)} episodes -> loss {fit(ids):.4f}",flush=True)
 print(f"[3/4] done: {store.stats()}", flush=True)

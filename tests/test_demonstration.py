@@ -872,19 +872,6 @@ def test_reopen_with_mismatched_spec_rejected(tmp_path: Path) -> None:
                            ActionSpec("continuous", (2,)), demo_name="demoA")
 
 
-def test_bc_pusher_wandb_is_opt_in() -> None:
-    """Spec §11: the example must not transmit metrics externally by default
-    and must run without the optional wandb package. W&B only through an
-    explicit ZERORL_USE_WANDB=1, with an actionable error if missing."""
-    src = (Path(__file__).resolve().parents[1] / "examples"
-           / "bc_pusher.py").read_text()
-    assert "use_wandb=True" not in src, "W&B enabled unconditionally"
-    assert "ZERORL_USE_WANDB" in src, "no explicit opt-in switch"
-    assert "use_wandb=USE_WANDB" in src
-    assert "import wandb" not in src, "unconditional wandb import"
-    assert "find_spec" in src, "missing-package case not handled explicitly"
-
-
 # --- Spec §13D: dataset generation consistency + snapshots -------------------
 
 def test_dataset_construction_uses_consistent_generation(

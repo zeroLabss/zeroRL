@@ -51,8 +51,7 @@ class TrainConfig:
                 "timestamp // (rollout_steps * num_envs) "
                 f"(currently {self.timestamp} // ({self.rollout_steps} * {self.num_envs}) "
                 f"= {self.timestamp // (self.rollout_steps * self.num_envs)}). "
-                "Set TrainConfig.timestamp, rollout_steps or num_envs instead."
-                )
+                "Set TrainConfig.timestamp, rollout_steps or num_envs instead.")
 
     @property
     def model_path(self):
@@ -64,8 +63,7 @@ class TrainConfig:
         raise AttributeError(
                 "TrainConfig.model_path is read-only: it is derived from "
                 "model_name and model_save_path. "
-                "Set TrainConfig.model_name or TrainConfig.model_save_path instead."
-                )
+                "Set TrainConfig.model_name or TrainConfig.model_save_path instead.")
 
 
 @dataclass

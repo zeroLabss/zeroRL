@@ -68,6 +68,16 @@ class TestCreateLogger:
             log.close()
             mock_wandb.finish.assert_called_once()
 
+    def test_wandb_logs_global_step_without_resume_offset(self) -> None:
+        """log() receives the GLOBAL update index (train() loops from start_step);
+        wandb must log it as-is — re-adding start_step jumps to 2*start_step."""
+        mock_wandb = MagicMock()
+        with patch("zerorl.logger.wandb", mock_wandb):
+            log = create_logger(_cfg(), AlgoConfig(), use_wandb=True, start_step=100)
+            log({"loss": 1.0}, step=100)
+            mock_wandb.log.assert_called_once_with({"loss": 1.0}, step=100)
+            log.close()
+
     def test_tb_backend_receives_cleaned_metrics(self) -> None:
         mock_writer = MagicMock()
         with patch("zerorl.logger.SummaryWriter", mock_writer):
@@ -240,7 +250,9 @@ def test_wandb_log_failure_propagates(monkeypatch) -> None:
     """Current contract: wandb.log errors PROPAGATE out of log() (strict)."""
     import zerorl.logger as lg
 
-    monkeypatch.setattr(lg.wandb, "init", lambda **_kwargs: None)
+    # init must return a Run-like object: create_logger reads run.id to capture
+    # the resume identity (a bare None crashes before the log() assertion).
+    monkeypatch.setattr(lg.wandb, "init", lambda **_kwargs: MagicMock(id="run-test"))
 
     def _bad_log(*_a, **_k):
         raise RuntimeError("comm dropped")

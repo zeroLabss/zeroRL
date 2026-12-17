@@ -300,6 +300,50 @@ class TestBaseTrainTrain:
         env.close()
 
     @pytest.mark.gpu
+    def test_resume_continues_at_next_update(self, tmp_path: Path, device: torch.device) -> None:
+        """A checkpoint saved after update k resumes at k+1: re-running update k
+        would duplicate it; pre-"logger" bundles (no "logger" key) must also
+        resume without crashing."""
+        obs_dim, act_dim, rollout_steps = 4, 2, 16
+
+        def build():
+            agent = MockAgent(obs_dim, act_dim)
+            env = FakeVecEnv(num_envs=1, obs_dim=obs_dim, act_dim=act_dim,
+                             steps_until_done=(100,), auto_reset=True)
+            cfg = _make_train_config(tmp_path, device)
+            cfg.rollout_steps = rollout_steps
+            cfg.timestamp = rollout_steps * 6      # -> num_update = 6
+            cfg.num_envs = 1
+            buf = Buffer(capacity=cfg.rollout_steps, num_envs=cfg.num_envs,
+                         schema={"state": (obs_dim,), "reward": (), "terminated": (),
+                                 "action": (), "log_prob": (), "entropy": (), "value": (),
+                                 "truncated": (), "final_value": ()},
+                         device=cfg.device)
+            trainer = BaseTrain(agent, env, buf, _make_counting_update_weights([]),
+                                cfg, AlgoConfig(), require_buffer_size=4)
+            counter: list[int] = []
+            trainer.update_weights = _make_counting_update_weights(counter)
+            return trainer, counter
+
+        # save_every=5 -> the ONLY checkpoint lands at step 4 (5 % 5 == 0);
+        # step 5 (6 % 5 != 0) is never saved, so the file holds last-completed step 4
+        trainer_a, counter_a = build()
+        trainer_a.train(use_wandb=False, use_tb=False, resume_file="res", save_every=5)
+        assert len(counter_a) == 6
+
+        ckpt = tmp_path / "res.pt"
+        assert ckpt.exists()
+        # pre-"logger" bundles have no "logger" key: resume must not crash on them
+        bundle = torch.load(ckpt, map_location="cpu")
+        bundle.pop("logger", None)
+        torch.save(bundle, ckpt)
+
+        trainer_b, counter_b = build()
+        trainer_b.train(use_wandb=False, use_tb=False, resume_file="res", save_every=5)
+        # updates 0..4 are done -> exactly update 5 remains; a re-run of 4 would give 2
+        assert len(counter_b) == 1
+
+    @pytest.mark.gpu
     def test_train_raises_on_empty_buffer(self, tmp_path: Path, device: torch.device) -> None:
         obs_dim, act_dim = 4, 2
         rollout_steps = 8

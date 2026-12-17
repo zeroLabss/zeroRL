@@ -250,7 +250,9 @@ class BaseTrain:
             logger_meta = resume_bundle.get("logger") or logger_meta
             rs = resume_bundle.get("rollout_state") or {}
             self.state = rs.get("state", Tensor()).to(self.device)
-            self.current_episode_reward = rs.get("current_episode_reward")
+            cer = rs.get("current_episode_reward")
+            # rollout_state tensors load on CPU (map_location="cpu"): move to device
+            self.current_episode_reward = cer.to(self.device) if cer is not None else None
             self.episode_rewards = rs.get("episode_rewards", [])
 
         log = create_logger(self.config, self.algo_config,

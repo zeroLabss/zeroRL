@@ -129,7 +129,9 @@ class DemonstrationStore:
         lock_path = lock_dir / f"{key}.lock"
         if lock_path.is_symlink():
             raise ValueError(f"Lock file cannot be a symlink: {lock_path}")
-        self._lock = FileLock(str(lock_path))
+        # Windows filelock unlinks the lock file on release; Linux leaves it.
+        # The store contract is that the lock pathname stays in .zerorl-locks.
+        self._lock = FileLock(str(lock_path), preserve_lock_file=True)
 
         with self._lock:
             self._check_paths()

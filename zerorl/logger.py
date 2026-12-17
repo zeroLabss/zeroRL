@@ -55,7 +55,9 @@ def create_logger(config: TrainConfig, algo_config: AlgoConfig, *,
                 clean_metrics[k] = float(v)
 
         if use_wandb:
-            wandb.log(clean_metrics, step= start_step + step)
+            # `step` is the GLOBAL update index (train() loops from start_step);
+            # offsetting again would jump a resumed run to 2*start_step.
+            wandb.log(clean_metrics, step=step)
 
         if use_tb:
             for key, value in clean_metrics.items():

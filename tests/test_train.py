@@ -302,7 +302,8 @@ class TestBaseTrainTrain:
     @pytest.mark.gpu
     def test_resume_continues_at_next_update(self, tmp_path: Path, device: torch.device) -> None:
         """A checkpoint saved after update k resumes at k+1: re-running update k
-        would duplicate it (and log a non-increasing wandb step)."""
+        would duplicate it; pre-"logger" bundles (no "logger" key) must also
+        resume without crashing."""
         obs_dim, act_dim, rollout_steps = 4, 2, 16
 
         def build():

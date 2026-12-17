@@ -229,6 +229,10 @@ class BaseTrain:
             use_wandb: Whether to log to Weights & Biases.
             use_tb: Whether to log to TensorBoard.
             export_onnx: Whether to export a deterministic ONNX policy after training.
+            resume_file: Basename (no .pt) of a checkpoint in model_save_path; when the
+                file exists, training resumes at the update AFTER the saved step.
+            save_every: Save a resume checkpoint every N updates when resume_file is set
+                (<=0 disables periodic saving).
         """
         is_profile = self.config.profile
         is_cuda = True if str(self.device).startswith("cuda") else False
@@ -239,8 +243,11 @@ class BaseTrain:
         if resume_file is not None and Path(resume_file_path).exists():
             resume_bundle = load_train_checkpoint(resume_file_path, agent = self.agent, optimizer = self.optimizer,
                                                   scheduler = self.scheduler, normalizer = self.normalizer)
-            start_step = resume_bundle["step"]
-            logger_meta = resume_bundle.get("logger")
+            # bundle["step"] is the last COMPLETED update: resume at the NEXT one,
+            # otherwise range(start_step, ...) re-runs the saved update.
+            start_step = resume_bundle["step"] + 1
+            # pre-"logger" bundles have no key: keep the None defaults
+            logger_meta = resume_bundle.get("logger") or logger_meta
             rs = resume_bundle.get("rollout_state") or {}
             self.state = rs.get("state", Tensor()).to(self.device)
             self.current_episode_reward = rs.get("current_episode_reward")

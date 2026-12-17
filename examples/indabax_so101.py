@@ -17,34 +17,52 @@ from __future__ import annotations
 
 import sys
 import time
-from pathlib import Path
-
+import os
+import hashlib
+import shutil
+import urllib.request
 import imageio.v2 as imageio
 import mujoco
 import numpy as np
 import torch
 from torch.utils.data import DataLoader
-
+from pathlib import Path
 from zerorl.algorithms.bc.bc import bc_func
 from zerorl.config import AlgoConfig
 from zerorl.demonstration import (
     ActionSpec,
     DemonstrationDataset,
     DemonstrationStore,
-    TensorSpec,
-)
+    TensorSpec)
 from zerorl.deploy import export_to_onnx
 from zerorl.functions import deterministic_action
 from zerorl.helpers.factory import ActorCriticAgent
 
 ROOT = Path(__file__).resolve().parents[1]
-XML = ROOT / "examples" / "assets" / "so101" / "tabletop.xml"
 ARM = ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll")
 OPEN = 1.55
 CLOSED = -0.12
 CUBE_BODIES = ("cube_a", "cube_b")
 BIN = np.array([0.20, 0.14])
+ASSETS_URL = ("https://github.com/zeroLabss/zeroRL/releases/download/"
+              "so101-assets-v1/so101-assets-v1.tar.gz")
+ASSETS_SHA256 = "bc178072f4cd42d6bc1c3bcbeeaf08160d7fda4ce77d525a0eecf1c4ba25e418"
+CACHE = Path(os.environ.get("ZERO_RL_ASSETS_CACHE",
+             Path.home() / ".cache" / "zerorl")) / "so101-v1"
 
+
+def ensure_so101_assets() -> Path:
+    target = CACHE / "assets"
+    if target.exist() and any(target.glob("*.stl")):
+        return CACHE
+    CACHE.mkdir(parents=True, exist_ok=True)
+    tmp = CACHE / "assets.tar/gz"
+    urllib.request.urlretrieve(ASSETS_URL, tmp)
+    if hashlib.sha256(tmp.read_bytes()).hexdigest() != ASSETS_SHA256:
+        tmp.unlink()
+    shutil.unpack_archive(tmp, CACHE)
+    tmp.unlink()
+    return CACHE
 
 def _arm_index(model: mujoco.MjModel) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     adr = np.array([model.jnt_qposadr[model.joint(n).id] for n in ARM], dtype=int)
@@ -225,7 +243,8 @@ def _weld(model: mujoco.MjModel, data: mujoco.MjData, name: str, on: bool) -> No
 
 
 def _open_scene() -> tuple[mujoco.MjModel, mujoco.MjData, np.ndarray, np.ndarray, _IK]:
-    model = mujoco.MjModel.from_xml_path(str(XML))
+    xml_dir = ensure_so101_assets()
+    model = mujoco.MjModel.from_xml_path(str(xml_dir/"tabletop.xml"))
     _robot_does_not_self_collide(model)
     data = mujoco.MjData(model)
     adr, _, _ = _arm_index(model)
@@ -392,6 +411,7 @@ def train() -> None:
 
 
 if __name__ == "__main__":
+
     mode = sys.argv[1] if len(sys.argv) > 1 else "expert"
     if mode == "probe":
         play(record=False, probe=True)

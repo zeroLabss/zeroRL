@@ -1,0 +1,8 @@
+SO-101 model files in this directory (so101_new_calib.xml and assets/*.stl)
+come from TheRobotStudio/SO-ARM100, path Simulation/SO101.
+
+https://github.com/TheRobotStudio/SO-ARM100
+
+They are licensed under the Apache License, Version 2.0. The license text
+is in LICENSE in this directory. tabletop.xml is a zeroRL scene that includes
+that model.

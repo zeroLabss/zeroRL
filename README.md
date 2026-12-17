@@ -1,6 +1,7 @@
 [![PyPI version](https://img.shields.io/pypi/v/zerorl)](https://pypi.org/project/zerorl/)
 [![Python](https://img.shields.io/pypi/pyversions/zerorl)](https://pypi.org/project/zerorl/)
-[![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://github.com/Dar-rius/zeroRL/blob/main/LICENSE)
+[![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://github.com/zeroLabss/zeroRL/blob/main/LICENSE)
+[![Unit Tests](https://github.com/zeroLabss/zeroRL/actions/workflows/test.yml/badge.svg?branch=main&event=push)](https://github.com/zeroLabss/zeroRL/actions/workflows/test.yml)
 
 <div align="center">
   <h1> zeroRL </h1>
@@ -242,6 +243,7 @@ See the examples below for different ways to use zeroRL, from high-level trainin
 | --- | --- |
 | [Bipedal (Gymnasium)](https://github.com/zeroLabss/zeroRL/blob/main/examples/bipedal.py) | Train a custom agent with a custom buffer and PPO update function |
 | [Pusher (Gymnasium)](https://github.com/zeroLabss/zeroRL/blob/main/examples/bc_pusher.py) | Train an expert with PPO, collect demonstrations and train a student using BC and Dagger |
+| [SO-101 (Mujoco)](https://github.com/zeroLabss/zeroRL/blob/main/examples/indabax_so101.py) | Collect demonstrations and train a student using BC |
 | [Hopper (MuJoCo)](https://github.com/zeroLabss/zeroRL/blob/main/examples/hopper_mujoco_immediate.py) | Build a custom MuJoCo environment and training loop |
 | [Humanoid Standup (Gymnasium)](https://github.com/zeroLabss/zeroRL/blob/main/examples/humanoid_standup.py) | Train a HumanoidStandup agent with `easy_train_ppo` |
 | [Immediate Mode](https://github.com/zeroLabss/zeroRL/blob/main/examples/immediate_mode.py) | Build a fully customized training loop with zeroRL primitives |

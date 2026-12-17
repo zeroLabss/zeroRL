@@ -239,7 +239,7 @@ class BaseTrain:
         profiler = PhaseProfiler(self.config, is_cuda = is_cuda)
 
         start_step, resume_bundle, logger_meta = 0, None, {"wandb_run_id": None, "tb_logdir": None}
-        resume_file_path = f"{self.config.model_save_path}/{resume_file}.pt"
+        resume_file_path = f"{self.config.model_save_path}/{resume_file}.pt" if resume_file is not None else ""
         if resume_file is not None and Path(resume_file_path).exists():
             resume_bundle = load_train_checkpoint(resume_file_path, agent = self.agent, optimizer = self.optimizer,
                                                   scheduler = self.scheduler, normalizer = self.normalizer)
@@ -249,7 +249,6 @@ class BaseTrain:
             # pre-"logger" bundles have no key: keep the None defaults
             logger_meta = resume_bundle.get("logger") or logger_meta
             rs = resume_bundle.get("rollout_state") or {}
-            self.state = rs.get("state", Tensor()).to(self.device)
             self.current_episode_reward = rs.get("current_episode_reward").to(self.device) #type: ignore
             self.episode_rewards = rs.get("episode_rewards", [])
 
@@ -312,14 +311,19 @@ class BaseTrain:
             log(metrics, step)
             self.buffer.clear()
             if resume_file is not None and save_every > 0 and (step+1) % save_every == 0:
-                rollout_state = {"state": self.state,
-                                "current_episode_reward": self.current_episode_reward,
-                                "episode_rewards": self.episode_rewards}
+                rollout_state = {"current_episode_reward": self.current_episode_reward,
+                                 "episode_rewards": self.episode_rewards}
                 save_train_checkpoint(resume_file_path, agent=self.agent, optimizer=self.optimizer,
                                       scheduler=self.scheduler, step=step, normalizer=self.normalizer,
-                                      rollout_state=rollout_state, seed_base=self.seeds,
-                                      logger=log)
+                                      rollout_state=rollout_state, seed_base=self.seeds, logger=log)
 
+        last_step = start_step - 1
+        if resume_file is not None:
+            rollout_state = {"current_episode_reward": self.current_episode_reward,
+                             "episode_rewards": self.episode_rewards}
+            save_train_checkpoint(resume_file_path, agent=self.agent, optimizer=self.optimizer,
+                                  scheduler=self.scheduler, step=last_step, normalizer=self.normalizer,
+                                  rollout_state=rollout_state, seed_base=self.seeds, logger=log)
         self.env.close()
         log.close()
         if save_model: self.save()

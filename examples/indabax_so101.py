@@ -38,7 +38,9 @@ from zerorl.deploy import export_to_onnx
 from zerorl.functions import deterministic_action
 from zerorl.helpers.factory import ActorCriticAgent
 
+
 ROOT = Path(__file__).resolve().parents[1]
+XML_SRC = ROOT / "examples" / "assets" / "so101"
 ARM = ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll")
 OPEN = 1.55
 CLOSED = -0.12
@@ -52,16 +54,30 @@ CACHE = Path(os.environ.get("ZERO_RL_ASSETS_CACHE",
 
 
 def ensure_so101_assets() -> Path:
-    target = CACHE / "assets"
-    if target.exist() and any(target.glob("*.stl")):
+    """Fetch the SO-101 meshes from the pinned release on first use.
+
+    The STL binaries never live in git: a checksum-pinned release tarball
+    is downloaded once into the shared cache. The small XML scenes are
+    copied from the repo so mujoco's relative mesh paths resolve.
+    """
+    marker = CACHE / ".complete"
+    if marker.exists():
         return CACHE
     CACHE.mkdir(parents=True, exist_ok=True)
-    tmp = CACHE / "assets.tar/gz"
-    urllib.request.urlretrieve(ASSETS_URL, tmp)
-    if hashlib.sha256(tmp.read_bytes()).hexdigest() != ASSETS_SHA256:
-        tmp.unlink()
-    shutil.unpack_archive(tmp, CACHE)
+    tmp = CACHE / "assets.tar.gz"
+    print(f"downloading SO-101 assets -> {CACHE}")
+    with urllib.request.urlopen(ASSETS_URL, timeout=60) as resp, open(tmp, "wb") as fh:
+        shutil.copyfileobj(resp, fh)
+    digest = hashlib.sha256(tmp.read_bytes()).hexdigest()
+    if digest != ASSETS_SHA256:
+        tmp.unlink(missing_ok=True)
+        raise RuntimeError(f"SO-101 assets checksum mismatch ({digest} != {ASSETS_SHA256}); "
+                            "corrupted download or re-tagged release — delete the cache and retry")
+    shutil.unpack_archive(tmp, CACHE)                 # -> CACHE/assets/*.stl
     tmp.unlink()
+    for xml in ("tabletop.xml", "so101_new_calib.xml"):
+        shutil.copy2(XML_SRC / xml, CACHE / xml)
+    marker.touch()
     return CACHE
 
 def _arm_index(model: mujoco.MjModel) -> tuple[np.ndarray, np.ndarray, np.ndarray]:

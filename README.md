@@ -107,8 +107,7 @@ buffer = Buffer(
               "state": obs_shape, "action": act_shape,
               "reward": (), "terminated": (), "truncated": (),
               "entropy": (), "value": (), "return": (),
-              "log_prob": (), "advantage": () 
-          },
+              "log_prob": (), "advantage": (), "final_value": ()},
         device=config.device)
 
 # Define the update weights function

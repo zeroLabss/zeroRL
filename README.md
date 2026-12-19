@@ -1,6 +1,6 @@
 [![PyPI version](https://img.shields.io/pypi/v/zerorl)](https://pypi.org/project/zerorl/)
 [![Python](https://img.shields.io/pypi/pyversions/zerorl)](https://pypi.org/project/zerorl/)
-[![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://github.com/Dar-rius/zeroRL/blob/main/LICENSE)
+[![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://github.com/zeroLabss/zeroRL/blob/main/LICENSE)
 
 <div align="center">
   <h1> zeroRL </h1>
@@ -138,7 +138,7 @@ trainer = BaseTrain(agent, env, buffer, update_weights, config, algo_config)
 trainer.train(use_wandb=True, save_model=True)
 ```
 
-See [examples/bipedal.py](https://github.com/Dar-rius/zeroRL/blob/main/examples/bipedal.py) and [examples/reinforce.py](https://github.com/Dar-rius/zeroRL/blob/main/examples/reinforce.py) for complete examples.
+See [examples/bipedal.py](https://github.com/zeroLabss/zeroRL/blob/main/examples/bipedal.py) and [examples/reinforce.py](https://github.com/zeroLabss/zeroRL/blob/main/examples/reinforce.py) for complete examples.
 
 ### Low-level — build the training loop yourself
 
@@ -211,7 +211,7 @@ zeroRL provides a small set of composable components designed to remain explicit
 | **PPO** | ✅ Implemented & Tested |
 | **SAC** | 🚧 Planned / Contributions Welcome |
 
-*See the [roadmap](https://github.com/Dar-rius/zeroRL/issues/43) for planned algorithms and upcoming features. Contributions are welcome.*
+*See the [roadmap](https://github.com/zeroLabss/zeroRL/issues/43) for planned algorithms and upcoming features. Contributions are welcome.*
 
 ## Configuration
 
@@ -235,15 +235,15 @@ train = TrainConfig(
     model_name="my_agent",                 # Required, used to save model in a specific path
     project_name="my_experiment",          # Required, used for wandb/tensorboard
     model_save_path=".checkpoints",        # Default
-    timestamp=1_000_000,                   # Total training steps (renamed from 'timestamp' for clarity)
+    timestamp=1_000_000,                   # Total environment steps
     rollout_steps=2048,                    # Steps per rollout
     num_envs=1,                            # Parallel environments
     normalize=False,                       # Normalize observations of environment
     profile=False,                         # Profile steps of training
     debug=False,                           # Enable training pipeline validation and anomaly detection
     device=torch.device("cuda"),           # Tensor device, checks if the device has a GPU 
-    num_update=1_000_000 // (2048 * 1),    # Number of weight updates (total_timesteps // (rollout_steps * num_envs))
-    model_path=".checkpoints/my_agent.pt"  # Path for saving agent weights 
+    # Read-only, computed: train.num_update = timestamp // (rollout_steps * num_envs)
+    #                      train.model_path = f"{model_save_path}/{model_name}.pt"
 )
 ```
 
@@ -253,22 +253,22 @@ See the examples below for different ways to use zeroRL, from high-level trainin
 
 | Example | Description |
 | --- | --- |
-| [Bipedal (Gymnasium)](https://github.com/Dar-rius/zeroRL/blob/main/examples/bipedal.py) | Train a custom agent with a custom buffer and PPO update function |
-| [Hopper (MuJoCo)](https://github.com/Dar-rius/zeroRL/blob/main/examples/hopper_mujoco_immediate.py) | Build a custom MuJoCo environment and training loop |
-| [Hopper (Gymnasium)](https://github.com/Dar-rius/zeroRL/blob/main/examples/hopper_v5_baseline.py) | Train a Hopper agent quickly with `easy_train_ppo` |
-| [Humanoid Standup (Gymnasium)](https://github.com/Dar-rius/zeroRL/blob/main/examples/humanoid_standup.py) | Train a HumanoidStandup agent with `easy_train_ppo` |
-| [Immediate Mode](https://github.com/Dar-rius/zeroRL/blob/main/examples/immediate_mode.py) | Build a fully customized training loop with zeroRL primitives |
-| [REINFORCE](https://github.com/Dar-rius/zeroRL/blob/main/examples/reinforce.py) | Implement REINFORCE and plug it into `BaseTrain` |
-| [Reacher (MuJoCo)](https://github.com/Dar-rius/zeroRL/blob/main/examples/reacher_mujoco.py) | Build a custom Reacher environment and train it with `easy_train_ppo` |
-| [Point Mass (MuJoCo)](https://github.com/Dar-rius/zeroRL/blob/main/examples/point_mass.py) | Build a custom Point Mass environment and train it with `easy_train_ppo` |
+| [Bipedal (Gymnasium)](https://github.com/zeroLabss/zeroRL/blob/main/examples/bipedal.py) | Train a custom agent with a custom buffer and PPO update function |
+| [Hopper (MuJoCo)](https://github.com/zeroLabss/zeroRL/blob/main/examples/hopper_mujoco_immediate.py) | Build a custom MuJoCo environment and training loop |
+| [Hopper (Gymnasium)](https://github.com/zeroLabss/zeroRL/blob/main/examples/hopper_v5_baseline.py) | Train a Hopper agent quickly with `easy_train_ppo` |
+| [Humanoid Standup (Gymnasium)](https://github.com/zeroLabss/zeroRL/blob/main/examples/humanoid_standup.py) | Train a HumanoidStandup agent with `easy_train_ppo` |
+| [Immediate Mode](https://github.com/zeroLabss/zeroRL/blob/main/examples/immediate_mode.py) | Build a fully customized training loop with zeroRL primitives |
+| [REINFORCE](https://github.com/zeroLabss/zeroRL/blob/main/examples/reinforce.py) | Implement REINFORCE and plug it into `BaseTrain` |
+| [Reacher (MuJoCo)](https://github.com/zeroLabss/zeroRL/blob/main/examples/reacher_mujoco.py) | Build a custom Reacher environment and train it with `easy_train_ppo` |
+| [Point Mass (MuJoCo)](https://github.com/zeroLabss/zeroRL/blob/main/examples/point_mass.py) | Build a custom Point Mass environment and train it with `easy_train_ppo` |
 
 ## Contributing
 
 zeroRL is actively developed with a focus on modularity and research-grade flexibility.
 
-Take a look at the [roadmap](https://github.com/Dar-rius/zeroRL/issues/43) for planned features and open tasks. 
+Take a look at the [roadmap](https://github.com/zeroLabss/zeroRL/issues/43) for planned features and open tasks. 
 
-To propose a feature, report a bug, or discuss an idea, please [open an issue](https://github.com/Dar-rius/zeroRL/issues). 
+To propose a feature, report a bug, or discuss an idea, please [open an issue](https://github.com/zeroLabss/zeroRL/issues). 
 
 Pull requests are welcome.
 

@@ -183,13 +183,17 @@ def ppo_func(agent: BaseAgent,
         history = []
         for _ in range(algo_config.epochs):
             shuffle_index = torch.randperm(dataset_size, device=flat_data["return"].device)
-            for start in range(0, dataset_size, algo_config.batch_size):
+            # Drop the last incomplete minibatch: a smaller batch triggers a
+            # torch.compile recompilation (one minibatch of the whole set is kept
+            # when dataset_size < batch_size).
+            last_start = max(dataset_size - algo_config.batch_size, 0)
+            for start in range(0, last_start + 1, algo_config.batch_size):
                 end = start + algo_config.batch_size
                 idx = shuffle_index[start:end]
                 optimizer.zero_grad(set_to_none=True)
                 torch.compiler.cudagraph_mark_step_begin()
                 global_losses: dict[str, Tensor] = ppo_backward(agent, params, buffers, algo_config, flat_data, idx)
-                nn.utils.clip_grad_norm_(agent.parameters(), 0.5)
+                nn.utils.clip_grad_norm_(agent.parameters(), getattr(algo_config, "max_grad_norm", 0.5))
                 optimizer.step()
                 history.append({k: v.clone().detach() for k, v in global_losses.items()})
         return history

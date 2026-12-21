@@ -70,7 +70,7 @@ def load_train_checkpoint(path: str, *, agent: BaseAgent, optimizer: Optimizer,
         if "cuda" in state and torch.cuda.is_available():
             torch.cuda.set_rng_state_all(state["cuda"])
 
-    bundle = torch.load(path, map_location=map_location)
+    bundle = torch.load(path, map_location=map_location, weights_only=True)
     if bundle.get("format_version") != FORMAT_VERSION:
         raise CheckpointError(f"checkpoint format_version={bundle.get('format_version')}, "
                               f"expected {FORMAT_VERSION}; incompatible checkpoint")

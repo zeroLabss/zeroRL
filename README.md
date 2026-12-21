@@ -121,7 +121,7 @@ trainer = BaseTrain(agent, env, buffer, update_weights, config, algo_config)
 trainer.train(use_wandb=True, save_model=True)
 ```
 
-See [examples/bipedal.py](https://github.com/Dar-rius/zeroRL/blob/main/examples/bipedal.py) and [examples/reinforce.py](https://github.com/Dar-rius/zeroRL/blob/main/examples/reinforce.py) for complete examples.
+See [examples/bipedal.py](https://github.com/zeroLabss/zeroRL/blob/main/examples/bipedal.py) and [examples/reinforce.py](https://github.com/zeroLabss/zeroRL/blob/main/examples/reinforce.py) for complete examples.
 
 ### Low-level — build the training loop yourself
 
@@ -222,15 +222,15 @@ train = TrainConfig(
     model_name="my_agent",                 # Required, used to save model in a specific path
     project_name="my_experiment",          # Required, used for wandb/tensorboard
     model_save_path=".checkpoints",        # Default
-    timestamp=1_000_000,                   # Total training steps (renamed from 'timestamp' for clarity)
+    timestamp=1_000_000,                   # Total environment steps
     rollout_steps=2048,                    # Steps per rollout
     num_envs=1,                            # Parallel environments
     normalize=False,                       # Normalize observations of environment
     profile=False,                         # Profile steps of training
     debug=False,                           # Enable training pipeline validation and anomaly detection
     device=torch.device("cuda"),           # Tensor device, checks if the device has a GPU 
-    num_update=1_000_000 // (2048 * 1),    # Number of weight updates (total_timesteps // (rollout_steps * num_envs))
-    model_path=".checkpoints/my_agent.pt"  # Path for saving agent weights 
+    # Read-only, computed: train.num_update = timestamp // (rollout_steps * num_envs)
+    #                      train.model_path = f"{model_save_path}/{model_name}.pt"
 )
 ```
 

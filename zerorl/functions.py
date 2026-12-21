@@ -341,7 +341,7 @@ def try_agent(env_eval: Any, agent: BaseAgent, config: TrainConfig, *, normalize
         if start is not None:
             frames.append(start[0])
         while not done_or_trunc:
-            state_tensor = processing_state(state, normalizer, update=False, device=config.device)
+            state_tensor = processing_state(state, normalizer, update=False, device=agent.device)
             with torch.inference_mode():
                 action = deterministic_action(agent, state_tensor)
             action_input = to_env_action(action, env_eval)

@@ -300,12 +300,11 @@ class TestBaseTrainTrain:
         env.close()
 
     @pytest.mark.gpu
-    def test_resume_replays_from_final_checkpoint(self, tmp_path: Path, device: torch.device) -> None:
-        """Current contract: train() unconditionally saves a FINAL checkpoint
-        after the loop with step = start_step - 1 (fresh run: -1), overwriting
-        the save_every checkpoint; resume starts at bundle["step"] + 1 and
-        therefore replays from this run's first update. Pre-"logger" bundles
-        (no "logger" key) must resume without crashing."""
+    def test_resume_after_completed_run_is_noop(self, tmp_path: Path, device: torch.device) -> None:
+        """train() saves a FINAL checkpoint with the last completed update
+        (num_update - 1); resume starts at bundle["step"] + 1, so resuming a
+        completed run runs no update. Pre-"logger" bundles (no "logger" key)
+        must resume without crashing."""
         obs_dim, act_dim, rollout_steps = 4, 2, 16
 
         def build():
@@ -327,8 +326,8 @@ class TestBaseTrainTrain:
             trainer.update_weights = _make_counting_update_weights(counter)
             return trainer, counter
 
-        # save_every=5 -> mid-run checkpoint at step 4; the unconditional final
-        # save (step = start_step - 1 = -1) overwrites it when the loop ends
+        # save_every=5 -> mid-run checkpoint at step 4; the final save stores
+        # the last completed update (step 5) when the loop ends
         trainer_a, counter_a = build()
         trainer_a.train(use_wandb=False, use_tb=False, resume_file="res", save_every=5)
         assert len(counter_a) == 6
@@ -337,14 +336,47 @@ class TestBaseTrainTrain:
         assert ckpt.exists()
         # pre-"logger" bundles have no "logger" key: resume must not crash on them
         bundle = torch.load(ckpt, map_location="cpu")
-        assert bundle["step"] == -1          # final save stores start_step - 1
+        assert bundle["step"] == 5           # last completed update
         bundle.pop("logger", None)
         torch.save(bundle, ckpt)
 
         trainer_b, counter_b = build()
         trainer_b.train(use_wandb=False, use_tb=False, resume_file="res", save_every=5)
-        # start_step = -1 + 1 = 0 -> range(0, 6) replays all 6 updates
-        assert len(counter_b) == 6
+        # start_step = 5 + 1 = 6 -> range(6, 6) runs nothing
+        assert len(counter_b) == 0
+
+    @pytest.mark.gpu
+    def test_resume_partial_run_continues(self, tmp_path: Path, device: torch.device) -> None:
+        """A run stopped after 3 of 6 updates resumes and runs only the 3 missing ones."""
+        obs_dim, act_dim, rollout_steps = 4, 2, 16
+
+        def build(n_updates: int):
+            agent = MockAgent(obs_dim, act_dim)
+            env = FakeVecEnv(num_envs=1, obs_dim=obs_dim, act_dim=act_dim,
+                             steps_until_done=(100,), auto_reset=True)
+            cfg = _make_train_config(tmp_path, device)
+            cfg.rollout_steps = rollout_steps
+            cfg.timestamp = rollout_steps * n_updates
+            cfg.num_envs = 1
+            buf = Buffer(capacity=cfg.rollout_steps, num_envs=cfg.num_envs,
+                         schema={"state": (obs_dim,), "reward": (), "terminated": (),
+                                 "action": (), "log_prob": (), "entropy": (), "value": (),
+                                 "truncated": (), "final_value": ()},
+                         device=cfg.device)
+            counter: list[int] = []
+            trainer = BaseTrain(agent, env, buf, _make_counting_update_weights(counter),
+                                cfg, AlgoConfig(), require_buffer_size=4)
+            return trainer, counter
+
+        trainer_a, counter_a = build(3)
+        trainer_a.train(use_wandb=False, use_tb=False, resume_file="part", save_every=0)
+        assert len(counter_a) == 3
+        assert torch.load(tmp_path / "part.pt", map_location="cpu")["step"] == 2
+
+        trainer_b, counter_b = build(6)
+        trainer_b.train(use_wandb=False, use_tb=False, resume_file="part", save_every=0)
+        assert len(counter_b) == 3
+        assert torch.load(tmp_path / "part.pt", map_location="cpu")["step"] == 5
 
     @pytest.mark.gpu
     def test_train_raises_on_empty_buffer(self, tmp_path: Path, device: torch.device) -> None:

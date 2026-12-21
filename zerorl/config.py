@@ -79,6 +79,8 @@ class AlgoConfig:
         ent_coef: Entropy bonus coefficient.
         value_coef: Value loss coefficient.
         epochs: PPO epochs per update.
+        max_grad_norm: Maximum global gradient norm (PPO update).
+        clip_vf: Whether to clip the value loss like the policy ratio.
         tau: Soft update coefficient (off-policy).
     """
 
@@ -92,6 +94,8 @@ class AlgoConfig:
     ent_coef: float = 0.01
     value_coef: float = 0.5
     epochs: int = 10
+    max_grad_norm: float = 0.5
+    clip_vf: bool = False
 
     # For off-policy
     tau: float = 0.005

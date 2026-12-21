@@ -200,7 +200,7 @@ class BaseTrain:
         """Print profiling metrics for the current training step to stderr."""
         sys.stderr.write(
                 f"\n\033[94m[Profile] Step {step} | FPS: {metrics.fps:.0f} | "
-                f"Rollout: {metrics.rollout_ms:.1f}ms | Update: {metrics.update_ms:1f}ms |"
+                f"Rollout: {metrics.rollout_ms:.1f}ms | Update: {metrics.update_ms:.1f}ms | "
                 f"VRAM: {metrics.vram_allocated_gb:.2f}GB (Peak: {metrics.vram_peak_gb:.2f}GB) | "
                 f"RAM: {metrics.ram_mb:.0f}MB\033[0m\n"
                 )
@@ -249,16 +249,22 @@ class BaseTrain:
             # pre-"logger" bundles have no key: keep the None defaults
             logger_meta = resume_bundle.get("logger") or logger_meta
             rs = resume_bundle.get("rollout_state") or {}
-            self.current_episode_reward = rs.get("current_episode_reward").to(self.device) #type: ignore
+            # Environment states are not checkpointed: the envs start fresh episodes
+            # below, so the partial return of the interrupted episodes is dropped.
+            self.current_episode_reward = None
             self.episode_rewards = rs.get("episode_rewards", [])
 
         log = create_logger(self.config, self.algo_config,
                             use_wandb=use_wandb, use_tb=use_tb,
                             wandb_run_id=logger_meta.get("wandb_run_id"),
                             tb_logdir=logger_meta.get("tb_logdir"), start_step=start_step)
-        state, _ = self.env.reset(seed = self.seeds)
+        # On resume, offset the seeds so the envs do not replay the initial episodes.
+        reset_seeds = self.seeds if start_step == 0 else [int(s) + start_step for s in self.seeds]
+        state, _ = self.env.reset(seed = reset_seeds)
         self.state = torch.as_tensor(state, dtype=torch.float32, device=self.config.device)
 
+        # Last COMPLETED update; unchanged when there is nothing left to run.
+        last_step = start_step - 1
         for step in tqdm(range(start_step, self.config.num_update)):
             if is_profile: profiler.start_phase()
 
@@ -316,8 +322,8 @@ class BaseTrain:
                 save_train_checkpoint(resume_file_path, agent=self.agent, optimizer=self.optimizer,
                                       scheduler=self.scheduler, step=step, normalizer=self.normalizer,
                                       rollout_state=rollout_state, seed_base=self.seeds, logger=log)
+            last_step = step
 
-        last_step = start_step - 1
         if resume_file is not None:
             rollout_state = {"current_episode_reward": self.current_episode_reward,
                              "episode_rewards": self.episode_rewards}

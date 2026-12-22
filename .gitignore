@@ -30,5 +30,6 @@ benchmarks/resources/results/figures/*.png
 # Superpowers local planning / SDD scratch (never commit)
 docs/superpowers/
 .superpowers/
+.data/
 examples/assets/so101/assets/
 so101-assets-v1.tar.gz

@@ -1,0 +1,8 @@
+ALOHA bimanual ViperX scene (XML, meshes, tabletop) from
+huggingface/gym-aloha, which vendors the MuJoCo model used by the ACT
+ALOHA simulation (Zhao et al.).
+
+https://github.com/huggingface/gym-aloha
+
+Licensed under the Apache License, Version 2.0. The license text is in
+LICENSE in this directory.

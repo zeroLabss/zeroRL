@@ -1,12 +1,15 @@
 """Unit tests for eval/policy primitives (zerorl.functions)."""
 
+import threading
 import warnings
+from typing import Any
 
 import gymnasium as gym
 import numpy as np
 import pytest
 import torch
 import torch.nn as nn
+from gymnasium.wrappers import TimeLimit
 
 from zerorl.config import TrainConfig
 from zerorl.functions import (
@@ -20,7 +23,106 @@ from zerorl.functions import (
     vectorize_env,
 )
 from zerorl.helpers.agent import BaseAgent
+from zerorl.helpers.env import BaseEnv
 from zerorl.helpers.factory import ActorCriticAgent
+
+
+class ResolvePlainEnv(BaseEnv):
+    def __init__(self) -> None:
+        super().__init__()
+        self.observation_space = gym.spaces.Box(-1, 1, (4,), dtype=np.float32)
+        self.action_space = gym.spaces.Discrete(2)
+
+    def reset(self, *, seed=None, options=None):
+        return np.zeros(4, dtype=np.float32), {}
+
+    def step(self, action):
+        return np.zeros(4, dtype=np.float32), 1.0, False, False, {}
+
+    def close(self):
+        pass
+
+
+class UnpicklablePlainEnv(BaseEnv):
+    """Custom env whose unwrapped instance cannot cross a worker pipe."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.observation_space = gym.spaces.Box(-1, 1, (4,), dtype=np.float32)
+        self.action_space = gym.spaces.Discrete(2)
+        self._lock = threading.Lock()
+
+    def reset(self, *, seed=None, options=None):
+        return np.zeros(4, dtype=np.float32), {}
+
+    def step(self, action):
+        return np.zeros(4, dtype=np.float32), 1.0, False, False, {}
+
+    def close(self):
+        pass
+
+
+def _make_unpicklable_plain_env():
+    return UnpicklablePlainEnv()
+
+
+def _make_timelimit_cartpole_7():
+    return TimeLimit(gym.make("CartPole-v1"), 7)
+
+
+def _make_timelimit_plain_terminating():
+    return TimeLimit(ResolvePlainTerminatingEnv(), 2)
+
+
+class CappedCartPole(gym.Wrapper):
+    """Wrapper class whose constructor applies TimeLimit cap 7."""
+
+    def __init__(self) -> None:
+        super().__init__(TimeLimit(gym.make("CartPole-v1"), 7))
+
+
+class ResolvePlainTerminatingEnv(BaseEnv):
+    """Custom env with no registry id; episodes end so eval can finish."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.observation_space = gym.spaces.Box(-1, 1, (4,), dtype=np.float32)
+        self.action_space = gym.spaces.Discrete(2)
+        self._steps = 0
+
+    def reset(self, *, seed=None, options=None):
+        super().reset(seed=seed)
+        self._steps = 0
+        return np.zeros(4, dtype=np.float32), {}
+
+    def step(self, action):
+        self._steps += 1
+        terminated = self._steps >= 3
+        return np.zeros(4, dtype=np.float32), 1.0, terminated, False, {}
+
+    def close(self):
+        pass
+
+
+def _instantiate_resolved(resolved: Any):
+    if isinstance(resolved, type):
+        return resolved()
+    if callable(resolved):
+        return resolved()
+    return gym.make(resolved)
+
+
+def _resolved_max_episode_steps(resolved: Any) -> int | None:
+    env = _instantiate_resolved(resolved)
+    try:
+        spec = getattr(env, "spec", None)
+        if spec is None:
+            spec = getattr(getattr(env, "unwrapped", env), "spec", None)
+        if spec is None:
+            return None
+        return spec.max_episode_steps
+    finally:
+        env.close()
 
 
 # ---------------------------------------------------------------------------
@@ -78,7 +180,7 @@ class TestResolveEnvSpec:
             fresh.close()
         env.close()
 
-    def test_none_id_falls_back_to_unwrapped_class(self) -> None:
+    def test_none_id_uses_rebuild_recipe(self) -> None:
         env = vectorize_env("CartPole-v1", num_envs=1)
         root_spec = env.envs[0].unwrapped.spec
         assert root_spec is not None  # gymnasium envs always carry a spec
@@ -86,10 +188,12 @@ class TestResolveEnvSpec:
         root_spec.id = None  # type: ignore[assignment]  # deliberate monkeypatch
         try:
             resolved = _resolve_env_spec(env)
-            assert isinstance(resolved, type)
-            fresh = resolved()  # must construct (wrapper class would TypeError)
-            assert isinstance(fresh.unwrapped, type(env.envs[0].unwrapped))
-            fresh.close()
+            assert callable(resolved) and not isinstance(resolved, type)
+            fresh = resolved()
+            try:
+                assert isinstance(fresh.unwrapped, type(env.envs[0].unwrapped))
+            finally:
+                fresh.close()
         finally:
             root_spec.id = old_id
             env.close()
@@ -116,6 +220,83 @@ class TestResolveEnvSpec:
         resolved = _resolve_env_spec(env)
         assert resolved is PlainEnv
         env.close()
+
+    def test_async_cartpole_returns_make_factory(self) -> None:
+        env = vectorize_env("CartPole-v1", num_envs=2, async_envs=True)
+        try:
+            resolved = _resolve_env_spec(env)
+            assert callable(resolved) and not isinstance(resolved, type)
+            fresh = resolved()
+            try:
+                assert fresh.spec is not None
+                assert fresh.spec.id == "CartPole-v1"
+            finally:
+                fresh.close()
+        finally:
+            env.close()
+
+    def test_async_custom_base_env_returns_its_class(self) -> None:
+        env = vectorize_env(ResolvePlainEnv, num_envs=2, async_envs=True)
+        try:
+            resolved = _resolve_env_spec(env)
+            assert resolved is ResolvePlainEnv
+        finally:
+            env.close()
+
+    def test_closed_async_cartpole_resolve_and_evaluate(self) -> None:
+        env = vectorize_env("CartPole-v1", num_envs=2, async_envs=True)
+        env.close()
+        resolved = _resolve_env_spec(env)
+        assert callable(resolved) and not isinstance(resolved, type)
+        fresh = resolved()
+        try:
+            assert fresh.spec is not None
+            assert fresh.spec.id == "CartPole-v1"
+        finally:
+            fresh.close()
+        agent = ActorCriticAgent(4, 2, is_discrete=True)
+        result = evaluate_policy(env, agent, seeds=[0],
+                                 normalizer=None, update=False,
+                                 device=torch.device("cpu"))
+        assert len(result["returns"]) == 1
+
+    def test_async_render_mode_resolve_without_gif(self) -> None:
+        env = vectorize_env("CartPole-v1", num_envs=2, async_envs=True)
+        try:
+            resolved = _resolve_env_spec(env, render_mode="rgb_array")
+            fresh = resolved()
+            try:
+                assert fresh.render_mode == "rgb_array"
+            finally:
+                fresh.close()
+        finally:
+            env.close()
+
+    def test_async_custom_callable_resolve_keeps_training_env_usable(self) -> None:
+        env = vectorize_env(_make_unpicklable_plain_env, num_envs=2, async_envs=True)
+        try:
+            resolved = _resolve_env_spec(env)
+            assert resolved is _make_unpicklable_plain_env
+            obs, _ = env.reset(seed=[0, 1])
+            assert obs.shape[0] == 2
+            obs, reward, terminated, truncated, info = env.step(env.action_space.sample())
+            assert obs.shape[0] == 2
+            assert reward.shape == (2,)
+        finally:
+            env.close()
+
+    def test_async_timelimit_callable_resolve_forces_render_mode(self) -> None:
+        env = vectorize_env(_make_timelimit_cartpole_7, num_envs=2, async_envs=True)
+        try:
+            resolved = _resolve_env_spec(env, render_mode="rgb_array")
+            assert callable(resolved) and not isinstance(resolved, type)
+            fresh = resolved()
+            try:
+                assert fresh.render_mode == "rgb_array"
+            finally:
+                fresh.close()
+        finally:
+            env.close()
 
 
 # ---------------------------------------------------------------------------
@@ -226,6 +407,116 @@ class TestEvaluatePolicy:
                                  device=torch.device("cpu"))
         assert len(result["returns"]) == 1
         env.close()
+
+    def test_evaluate_and_gif_from_async_training_env(self, tmp_path) -> None:
+        env = vectorize_env("CartPole-v1", num_envs=2, async_envs=True)
+        agent = ActorCriticAgent(4, 2, is_discrete=True)
+        cfg = TrainConfig(model_name="async_eval", model_save_path=str(tmp_path), project_name="AsyncEval")
+        cfg.device = torch.device("cpu")
+        try:
+            out = evaluate_policy(env, agent, seeds=[0], normalizer=None, update=False, device=cfg.device)
+            assert "mean" in out
+            try_agent(env, agent, cfg, iterations=1, gif_path=str(tmp_path / "async_eval"))
+        finally:
+            env.close()
+
+    def test_try_agent_resolve_after_async_close(self) -> None:
+        env = vectorize_env("CartPole-v1", num_envs=2, async_envs=True)
+        env.close()
+        resolved = _resolve_env_spec(env, render_mode="rgb_array")
+        fresh = resolved()
+        try:
+            assert fresh.render_mode == "rgb_array"
+        finally:
+            fresh.close()
+
+    def test_evaluate_policy_from_closed_async_env(self) -> None:
+        env = vectorize_env("CartPole-v1", num_envs=2, async_envs=True)
+        env.close()
+        agent = ActorCriticAgent(4, 2, is_discrete=True)
+        result = evaluate_policy(env, agent, seeds=[0],
+                                 normalizer=None, update=False,
+                                 device=torch.device("cpu"))
+        assert len(result["returns"]) == 1
+
+    def test_timelimit_callable_sync_async_evaluate_match(self) -> None:
+        agent = ActorCriticAgent(4, 2, is_discrete=True)
+        seeds = [0, 1, 2]
+        sync_env = vectorize_env(_make_timelimit_cartpole_7, num_envs=2)
+        async_env = vectorize_env(_make_timelimit_cartpole_7, num_envs=2, async_envs=True)
+        try:
+            sync_result = evaluate_policy(
+                sync_env, agent, seeds=seeds,
+                normalizer=None, update=False, device=torch.device("cpu"))
+            async_result = evaluate_policy(
+                async_env, agent, seeds=seeds,
+                normalizer=None, update=False, device=torch.device("cpu"))
+            assert async_result["returns"] == sync_result["returns"]
+        finally:
+            sync_env.close()
+            async_env.close()
+
+    @pytest.mark.parametrize(
+        ("env_spec", "env_kwargs", "expect_class"),
+        [
+            (_make_timelimit_cartpole_7, None, False),
+            ("CartPole-v1", {"max_episode_steps": 7}, False),
+            (CappedCartPole, None, False),
+            (ResolvePlainTerminatingEnv, None, True),
+            (_make_timelimit_plain_terminating, None, False),
+        ],
+        ids=[
+            "timelimit_callable",
+            "id_max_episode_steps",
+            "wrapper_class",
+            "plain_base_env",
+            "timelimit_no_id",
+        ],
+    )
+    def test_sync_async_resolve_eval_match(
+        self, env_spec, env_kwargs, expect_class
+    ) -> None:
+        agent = ActorCriticAgent(4, 2, is_discrete=True)
+        seeds = [0, 1, 2]
+        kwargs = dict(env_kwargs or {})
+        sync_env = vectorize_env(env_spec, num_envs=2, env_kwargs=kwargs)
+        async_env = vectorize_env(
+            env_spec, num_envs=2, env_kwargs=kwargs, async_envs=True)
+        try:
+            sync_resolved = _resolve_env_spec(sync_env)
+            async_resolved = _resolve_env_spec(async_env)
+            if expect_class:
+                assert sync_resolved is env_spec
+                assert async_resolved is env_spec
+            else:
+                assert callable(sync_resolved) and not isinstance(sync_resolved, type)
+                assert callable(async_resolved) and not isinstance(async_resolved, type)
+            assert (
+                _resolved_max_episode_steps(async_resolved)
+                == _resolved_max_episode_steps(sync_resolved)
+            )
+            if env_spec is _make_timelimit_plain_terminating:
+                fresh = _instantiate_resolved(sync_resolved)
+                try:
+                    assert fresh._max_episode_steps == 2
+                finally:
+                    fresh.close()
+            elif env_spec in (_make_timelimit_cartpole_7, CappedCartPole) or kwargs.get("max_episode_steps") == 7:
+                assert _resolved_max_episode_steps(sync_resolved) == 7
+                assert all(ret <= 7.0 for ret in evaluate_policy(
+                    sync_env, agent, seeds=seeds,
+                    normalizer=None, update=False,
+                    device=torch.device("cpu"))["returns"])
+            sync_result = evaluate_policy(
+                sync_env, agent, seeds=seeds,
+                normalizer=None, update=False, device=torch.device("cpu"))
+            async_result = evaluate_policy(
+                async_env, agent, seeds=seeds,
+                normalizer=None, update=False, device=torch.device("cpu"))
+            assert async_result["returns"] == sync_result["returns"]
+        finally:
+            sync_env.close()
+            async_env.close()
 
     def test_none_id_env_does_not_crash(self) -> None:
         """Regression for C5: spec.id=None used to reach vectorize_env(None)."""

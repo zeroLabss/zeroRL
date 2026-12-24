@@ -4,7 +4,7 @@ Provides easy_train_ppo() which wires together agent, environment, buffer,
 and PPO update into a ready-to-train BaseTrain instance.
 """
 
-from typing import Callable
+from typing import Callable, Sequence
 from torch import optim
 from zerorl.helpers.factory import get_env, get_actor_critic_buffer, ActorCriticAgent
 from zerorl.helpers.train import BaseTrain
@@ -14,7 +14,7 @@ from zerorl.helpers.agent import BaseAgent
 from zerorl.helpers.env import BaseEnv
 from zerorl.functions import get_obs_act, set_seed
 
-def easy_train_ppo(env_spec: str | Callable | BaseEnv, 
+def easy_train_ppo(env_spec: str | Callable | BaseEnv | Sequence[str | Callable | BaseEnv], 
                     config: TrainConfig,
                     algo_config: AlgoConfig,
                     *,
@@ -30,7 +30,8 @@ def easy_train_ppo(env_spec: str | Callable | BaseEnv,
     Automatically builds the environment, agent, buffer, and update function.
 
     Args:
-        env_spec: Gymnasium env ID string, BaseEnv subclass/instance, or callable.
+        env_spec: Gymnasium env ID string, BaseEnv subclass/instance, callable,
+            or a sequence of those (one spec per env).
         config: Training configuration (device, paths, timesteps).
         algo_config: Algorithm hyperparameters (lr, gamma, clip_eps, etc.).
         hidden_layer: Hidden layer size for the default ActorCriticAgent.
@@ -43,7 +44,7 @@ def easy_train_ppo(env_spec: str | Callable | BaseEnv,
         BaseTrain instance ready for .train() or .test().
     """
     seeds = set_seed(seed, config.num_envs)
-    env = get_env(env_spec, config.num_envs, render_mode)
+    env = get_env(env_spec, config.num_envs, render_mode, async_envs=config.async_envs)
     obs_dim, act_dim, n_obs, n_act, is_discrete = get_obs_act(env)
 
     if agent is not None:

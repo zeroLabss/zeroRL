@@ -156,3 +156,14 @@ class TestTrainConfig:
         assert cfg.num_update == 10
         cfg.rollout_steps = 250
         assert cfg.num_update == 4
+
+    def test_async_envs_defaults_false(self) -> None:
+        cfg = TrainConfig(model_name="m", model_save_path="/tmp", project_name="test")
+        assert cfg.async_envs is False
+
+    def test_async_envs_can_be_enabled(self) -> None:
+        cfg = TrainConfig(
+            model_name="m", model_save_path="/tmp", project_name="test",
+            async_envs=True,
+        )
+        assert cfg.async_envs is True

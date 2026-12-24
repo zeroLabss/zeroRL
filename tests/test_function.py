@@ -1,13 +1,15 @@
 ﻿"""Unit tests for utility functions (zerorl.functions)."""
 
 import os
+import gymnasium as gym
 import numpy as np
 import pytest
 import torch
 import torch.nn as nn
-from gymnasium.vector import SyncVectorEnv
+from gymnasium.vector import AsyncVectorEnv, SyncVectorEnv
 from zerorl.helpers.agent import BaseAgent, eval_action
 from zerorl.functions import (
+    _async_mp_context,
     env_step,
     get_buffer_params_model,
     get_obs_act,
@@ -19,6 +21,10 @@ from zerorl.functions import (
 )
 from zerorl.compiler import fast_compile, _cxx_compiler_available
 from zerorl.processing import NormMeanStd
+
+
+def _make_cartpole():
+    return gym.make("CartPole-v1")
 
 
 # ---------------------------------------------------------------------------
@@ -184,6 +190,58 @@ class TestVectorizeEnv:
         assert isinstance(env, SyncVectorEnv)
         env.close()
 
+    def test_async_envs_false_is_default_sync(self) -> None:
+        env = vectorize_env("CartPole-v1", num_envs=1)
+        try:
+            assert isinstance(env, SyncVectorEnv)
+            assert env.effective_config()["async_envs"] is False
+        finally:
+            env.close()
+
+    def test_async_ale_parent_effective_config(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """ALE/ metadata is recorded in the parent before async workers start.
+
+        Real ALE envs need ale_py + ROMs. This stubs AsyncVectorEnv so the
+        parent path can be asserted without constructing a ROM-backed env.
+        """
+
+        class _StubAsyncVectorEnv:
+            def __init__(self, env_fns, autoreset_mode=None, context=None) -> None:
+                self.env_fns = env_fns
+                self.metadata = {"autoreset_mode": autoreset_mode, "context": context}
+
+            def close(self) -> None:
+                pass
+
+        monkeypatch.setattr("zerorl.functions.AsyncVectorEnv", _StubAsyncVectorEnv)
+        env = vectorize_env("ALE/Pong-v5", num_envs=2, async_envs=True)
+        try:
+            cfg = env.effective_config()
+            assert cfg["atari_preprocess"] is not None
+            assert cfg["frame_stack"] == 4
+            assert cfg["env_kwargs"]["frameskip"] == 1
+            assert cfg["rebuild"]["kwargs"]["frameskip"] == 1
+            assert cfg["async_envs"] is True
+            assert env.metadata["context"] == _async_mp_context()
+        finally:
+            env.close()
+
+    def test_linux_async_context_prefers_forkserver(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("zerorl.functions.sys.platform", "linux")
+        monkeypatch.setattr(
+            "zerorl.functions.multiprocessing.get_all_start_methods",
+            lambda: ["fork", "spawn", "forkserver"],
+        )
+        assert _async_mp_context() == "forkserver"
+
+    def test_non_linux_async_context_keeps_platform_default(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("zerorl.functions.sys.platform", "win32")
+        assert _async_mp_context() is None
+
     def test_num_envs_propagates(self) -> None:
         env = vectorize_env("CartPole-v1", num_envs=3)
         obs: np.ndarray
@@ -192,11 +250,25 @@ class TestVectorizeEnv:
         env.close()
 
     def test_callable_spec(self) -> None:
-        env = vectorize_env(lambda: __import__("gymnasium").make("CartPole-v1"), num_envs=1)
+        env = vectorize_env(lambda: gym.make("CartPole-v1"), num_envs=1)
         obs: np.ndarray
         obs, _ = env.reset(seed=0)
         assert obs.shape == (1, 4)
         env.close()
+
+    def test_sequence_of_callables_async(self) -> None:
+        env = vectorize_env([_make_cartpole, _make_cartpole], num_envs=2,
+                            async_envs=True)
+        try:
+            assert isinstance(env, AsyncVectorEnv)
+            obs, _ = env.reset(seed=[0, 1])
+            assert obs.shape == (2, 4)
+        finally:
+            env.close()
+
+    def test_sequence_length_mismatch_raises(self) -> None:
+        with pytest.raises(ValueError, match="must equal len\\(env_spec\\)"):
+            vectorize_env([_make_cartpole], num_envs=2)
 
     def test_class_spec(self) -> None:
         import gymnasium.envs.classic_control.cartpole as cp

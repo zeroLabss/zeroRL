@@ -22,6 +22,12 @@ class TrainConfig:
         model_path: Computed as "{model_save_path}/{model_name}.pt".
         timestamp: Total environment timesteps for training.
         rollout_steps: Steps collected before each PPO update.
+        num_envs: Number of parallel environments.
+        async_envs: If True, BaseTrain / easy_train_ppo wrap the env in
+            AsyncVectorEnv (one worker process per env). Default False
+            keeps SyncVectorEnv. On Windows and macOS, spawn requires the
+            usual ``if __name__ == "__main__":`` guard when True. Linux
+            workers start with ``forkserver`` when that method exists.
         num_update: Computed as timestamp // (rollout_steps * num_envs).
     """
     model_name: str
@@ -30,6 +36,7 @@ class TrainConfig:
     timestamp: int = 1_000_000
     rollout_steps: int = 2048
     num_envs: int = 1
+    async_envs: bool = False
     normalize: bool = False
     profile: bool = False
     debug: bool = False

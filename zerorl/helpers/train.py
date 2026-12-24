@@ -86,7 +86,12 @@ class BaseTrain:
                         {"get_action": "Your agent should have the method `get_action`"})
         self.env = env
         if not isinstance(self.env, gym.vector.VectorEnv) and not getattr(self.env, "auto_reset", False):
-            self.env = vectorize_env(self.env, num_envs = self.num_envs, render_mode = render_mode)
+            self.env = vectorize_env(
+                self.env,
+                num_envs = self.num_envs,
+                render_mode = render_mode,
+                async_envs = self.config.async_envs,
+            )
         self.state = Tensor()
         self.buffer = buffer
         self.update_weights = update_weights
@@ -258,80 +263,82 @@ class BaseTrain:
                             use_wandb=use_wandb, use_tb=use_tb,
                             wandb_run_id=logger_meta.get("wandb_run_id"),
                             tb_logdir=logger_meta.get("tb_logdir"), start_step=start_step)
-        # On resume, offset the seeds so the envs do not replay the initial episodes.
-        reset_seeds = self.seeds if start_step == 0 else [int(s) + start_step for s in self.seeds]
-        state, _ = self.env.reset(seed = reset_seeds)
-        self.state = torch.as_tensor(state, dtype=torch.float32, device=self.config.device)
+        try:
+            # On resume, offset the seeds so the envs do not replay the initial episodes.
+            reset_seeds = self.seeds if start_step == 0 else [int(s) + start_step for s in self.seeds]
+            state, _ = self.env.reset(seed = reset_seeds)
+            self.state = torch.as_tensor(state, dtype=torch.float32, device=self.config.device)
 
-        # Last COMPLETED update; unchanged when there is nothing left to run.
-        last_step = start_step - 1
-        for step in tqdm(range(start_step, self.config.num_update)):
-            if is_profile: profiler.start_phase()
+            # Last COMPLETED update; unchanged when there is nothing left to run.
+            last_step = start_step - 1
+            for step in tqdm(range(start_step, self.config.num_update)):
+                if is_profile: profiler.start_phase()
 
-            with profiler.track("rollout") if is_profile else contextlib.nullcontext():
-                self.rollout_phase()
+                with profiler.track("rollout") if is_profile else contextlib.nullcontext():
+                    self.rollout_phase()
 
-            if self.buffer.size < self.require_buffer_size: raise EmptyBufferError(self.buffer.size, self.require_buffer_size)
+                if self.buffer.size < self.require_buffer_size: raise EmptyBufferError(self.buffer.size, self.require_buffer_size)
 
-            if self.debug:
-                self.algo_config._debug_mode = True #type: ignore
-                weights_before = {k: v.clone() for k, v in self.agent.state_dict().items()}
+                if self.debug:
+                    self.algo_config._debug_mode = True #type: ignore
+                    weights_before = {k: v.clone() for k, v in self.agent.state_dict().items()}
 
-            with profiler.track("update") if is_profile else contextlib.nullcontext():
-                losses = self.update_weights(
-                                agent = self.agent,
-                                buffer = self.buffer,
-                                scheduler = self.scheduler,
-                                optimizer = self.optimizer,
-                                algo_config = self.algo_config)
+                with profiler.track("update") if is_profile else contextlib.nullcontext():
+                    losses = self.update_weights(
+                                    agent = self.agent,
+                                    buffer = self.buffer,
+                                    scheduler = self.scheduler,
+                                    optimizer = self.optimizer,
+                                    algo_config = self.algo_config)
 
-            if self.debug:
-                weights_after = self.agent.state_dict()
-                changed = any(not torch.allclose(weights_before[k], weights_after[k]) for k in weights_before)
-                if not changed:
-                    sys.stderr.write(
-                            "\n\033[93m [DEBUG ALERT] Model weights did not change after update_weights()!\n"
-                            "Did you forget to call `optimizer.step()` in your update function ?\033[0m\n"
-                            )
-               
-            if is_profile:
-                profile_data = profiler.end_phase()
-                self._log_profile_metrics(step, profile_data)
+                if self.debug:
+                    weights_after = self.agent.state_dict()
+                    changed = any(not torch.allclose(weights_before[k], weights_after[k]) for k in weights_before)
+                    if not changed:
+                        sys.stderr.write(
+                                "\n\033[93m [DEBUG ALERT] Model weights did not change after update_weights()!\n"
+                                "Did you forget to call `optimizer.step()` in your update function ?\033[0m\n"
+                                )
 
-            if len(self.episode_rewards) > 0:
-                recent = self.episode_rewards[-10:]
-                mean_reward = float(np.mean(recent))
-            else:
-                mean_reward = 0.0
+                if is_profile:
+                    profile_data = profiler.end_phase()
+                    self._log_profile_metrics(step, profile_data)
 
-            metrics = {"train/mean_episode_reward": mean_reward,
-                       "train/learning_rate": self.optimizer.param_groups[0]['lr']}
+                if len(self.episode_rewards) > 0:
+                    recent = self.episode_rewards[-10:]
+                    mean_reward = float(np.mean(recent))
+                else:
+                    mean_reward = 0.0
 
-            if self._should_evals(step):
-                evaluation = evaluate_policy(self.env, self.agent, self.eval_seeds, self.normalizer, False, self.device)
-                metrics["evals/mean_return"] = evaluation["mean"]
-                metrics["evals/std_return"] = evaluation["std"]
-            if use_wandb and is_profile:
-                for k, v in asdict(profile_data).items(): metrics[f"profile/{k}"] = v
-            for k, v in losses.items(): metrics[f"train/{k}"] = v
-            log(metrics, step)
-            self.buffer.clear()
-            if resume_file is not None and save_every > 0 and (step+1) % save_every == 0:
+                metrics = {"train/mean_episode_reward": mean_reward,
+                           "train/learning_rate": self.optimizer.param_groups[0]['lr']}
+
+                if self._should_evals(step):
+                    evaluation = evaluate_policy(self.env, self.agent, self.eval_seeds, self.normalizer, False, self.device)
+                    metrics["evals/mean_return"] = evaluation["mean"]
+                    metrics["evals/std_return"] = evaluation["std"]
+                if use_wandb and is_profile:
+                    for k, v in asdict(profile_data).items(): metrics[f"profile/{k}"] = v
+                for k, v in losses.items(): metrics[f"train/{k}"] = v
+                log(metrics, step)
+                self.buffer.clear()
+                if resume_file is not None and save_every > 0 and (step+1) % save_every == 0:
+                    rollout_state = {"current_episode_reward": self.current_episode_reward,
+                                     "episode_rewards": self.episode_rewards}
+                    save_train_checkpoint(resume_file_path, agent=self.agent, optimizer=self.optimizer,
+                                          scheduler=self.scheduler, step=step, normalizer=self.normalizer,
+                                          rollout_state=rollout_state, seed_base=self.seeds, logger=log)
+                last_step = step
+
+            if resume_file is not None:
                 rollout_state = {"current_episode_reward": self.current_episode_reward,
                                  "episode_rewards": self.episode_rewards}
                 save_train_checkpoint(resume_file_path, agent=self.agent, optimizer=self.optimizer,
-                                      scheduler=self.scheduler, step=step, normalizer=self.normalizer,
+                                      scheduler=self.scheduler, step=last_step, normalizer=self.normalizer,
                                       rollout_state=rollout_state, seed_base=self.seeds, logger=log)
-            last_step = step
-
-        if resume_file is not None:
-            rollout_state = {"current_episode_reward": self.current_episode_reward,
-                             "episode_rewards": self.episode_rewards}
-            save_train_checkpoint(resume_file_path, agent=self.agent, optimizer=self.optimizer,
-                                  scheduler=self.scheduler, step=last_step, normalizer=self.normalizer,
-                                  rollout_state=rollout_state, seed_base=self.seeds, logger=log)
-        self.env.close()
-        log.close()
+        finally:
+            self.env.close()
+            log.close()
         if save_model: self.save()
         if export_onnx:
             example = self.state

@@ -4,9 +4,8 @@ Worker (W) = an env-executing worker process.
 
 - W == 1: everything runs in the main process (sync path, reuses the
   Experiment A runners; mode="sync").
-- zeroRL: only W == 1 exists — ``vectorize_env`` builds a synchronous
-  ``SyncVectorEnv`` and zeroRL has no multi-process path. W >= 2 rows are
-  recorded as ``status="unsupported"`` (never faked).
+- zeroRL: W == 1 uses SyncVectorEnv; W == N uses AsyncVectorEnv (one
+  process per env). Intermediate W has no representation -> unsupported.
 - SB3: W == 1 (DummyVecEnv) or W == N (SubprocVecEnv, one process per env).
   Intermediate W (2, 4 with N=8) has no SB3 representation -> unsupported.
 - TorchRL: W in {1, 2, 4, 8} — W >= 2 uses ``MultiSyncCollector`` with W
@@ -54,7 +53,7 @@ class UnsupportedConfiguration(RuntimeError):
 def supported_workers(framework: str, num_envs: int = NUM_ENVS_B) -> set[int]:
     """Worker counts with a real implementation in each framework."""
     if framework == "zeroRL":
-        return {1}
+        return {1, num_envs}
     if framework == "SB3":
         return {1, num_envs}          # DummyVecEnv / SubprocVecEnv(1 proc per env)
     if framework == "TorchRL":
@@ -229,8 +228,9 @@ def run_b_collection(framework: str, cfg: CollectionConfig, num_workers: int,
     if num_workers not in supported_workers(framework, num_envs):
         if framework == "zeroRL":
             raise UnsupportedConfiguration(
-                "zeroRL has no multi-process environment path "
-                "(vectorize_env -> SyncVectorEnv only); W>=2 unsupported"
+                "zeroRL AsyncVectorEnv runs exactly one process per env, so only "
+                f"W=1 (SyncVectorEnv) and W={num_envs} (AsyncVectorEnv) exist; "
+                f"W={num_workers} unsupported"
             )
         if framework == "SB3":
             raise UnsupportedConfiguration(
@@ -245,7 +245,8 @@ def run_b_collection(framework: str, cfg: CollectionConfig, num_workers: int,
 
     if framework == "zeroRL":
         return run_zerorl_collection(cfg, num_envs, seed,
-                                     device=device)         # W=1
+                                     device=device,
+                                     async_envs=num_workers > 1)
     if framework == "SB3":
         return run_sb3_collection(cfg, num_envs, seed,
                                   subproc=num_workers > 1,

@@ -310,7 +310,7 @@ def _collector_device_kwargs(device: str) -> dict[str, Any]:
 
 
 def run_zerorl_collection(cfg: CollectionConfig, num_envs: int, seed: int,
-                          device: str = "cpu") -> dict:
+                          device: str = "cpu", async_envs: bool = False) -> dict:
     from zerorl.config import AlgoConfig, TrainConfig
     from zerorl.functions import derive_env_seeds, get_obs_act, vectorize_env
     from zerorl.helpers.factory import get_actor_critic_buffer
@@ -328,8 +328,12 @@ def run_zerorl_collection(cfg: CollectionConfig, num_envs: int, seed: int,
 
     with lifecycle() as lc:
         t0 = time.perf_counter()
-        factory = seeded_env_factory(cfg.env_id, seeds)
-        env = vectorize_env(factory, num_envs=num_envs)
+        # Per-env picklable factories keep FirstResetSeeded aligned with
+        # the sync Experiment A path and construct each env once. A single
+        # counter factory is also valid under async replay.
+        factory = (seeded_env_fns(cfg.env_id, seeds) if async_envs
+                   else seeded_env_factory(cfg.env_id, seeds))
+        env = vectorize_env(factory, num_envs=num_envs, async_envs=async_envs)
         lc.add("env", env.close)                 # P6: never skip env close
         obs_shape, act_shape, obs_n, act_n, is_discrete = get_obs_act(env)
         agent = build_deterministic_zerorl_agent(
@@ -419,6 +423,7 @@ def run_zerorl_collection(cfg: CollectionConfig, num_envs: int, seed: int,
             },
             "fingerprint": fb,
             "config_detail": {
+                "vec_env": type(env).__name__,
                 "rollout_chunk_rows_per_env": chunk,
                 "rollout_calls_warmup": steps_w, "rollout_calls_measure": steps_m,
                 "buffer_capacity_rows_per_env": capacity,

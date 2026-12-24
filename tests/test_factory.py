@@ -8,7 +8,7 @@ from zerorl.helpers.factory import (
     get_policy_buffer, get_replay_buffer, PolicyAgent,
 )
 from zerorl.buffer import Buffer
-from gymnasium.vector import SyncVectorEnv
+from gymnasium.vector import AsyncVectorEnv, SyncVectorEnv
 from zerorl.config import TrainConfig
 
 
@@ -30,6 +30,22 @@ class TestGetEnv:
         env = get_env("CartPole-v1", 2, None)
         assert isinstance(env, SyncVectorEnv)
         env.close()
+
+    def test_get_env_async_returns_async_vector_env(self) -> None:
+        env = get_env("CartPole-v1", 2, None, async_envs=True)
+        try:
+            assert isinstance(env, AsyncVectorEnv)
+        finally:
+            env.close()
+
+    def test_get_env_accepts_sequence_of_ids(self) -> None:
+        env = get_env(["CartPole-v1", "CartPole-v1"], 2, None, async_envs=True)
+        try:
+            assert isinstance(env, AsyncVectorEnv)
+            obs, _ = env.reset(seed=[0, 1])
+            assert obs.shape == (2, 4)
+        finally:
+            env.close()
 
     def test_get_env_num_envs_propagates(self) -> None:
         env = get_env("CartPole-v1", 4, None)

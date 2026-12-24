@@ -49,7 +49,15 @@ via `gym.make`. `mujoco` is a core dep.
   Episode-end bookkeeping uses `terminated | truncated`. GAE writes
   `"advantage"` and `"return"`.
 - `BaseTrain` lives in `zerorl.helpers.train` (NOT `zerorl.train`). Wraps envs lacking
-  `auto_reset=True` via `vectorize_env` (SAME_STEP). Logging via `create_logger`.
+  `auto_reset=True` via `vectorize_env` (SAME_STEP). `vectorize_env` defaults to
+  SyncVectorEnv SAME_STEP; `TrainConfig.async_envs=True` selects AsyncVectorEnv.
+  Windows/macOS spawn requires `if __name__ == "__main__":` when `async_envs=True`.
+  Linux async workers use `forkserver` when that start method exists.
+  Async callables are snapshotted so Gymnasium's parent dummy env cannot
+  mutate a shared factory. A single callable is replayed per worker so
+  construction order matches SyncVectorEnv; a sequence remains valid when
+  each env already has its own factory.
+  Logging via `create_logger`.
   Eval/GIF: `trainer.try_agent()` → `functions.try_agent` (AutoresetMode.DISABLED).
   GIF frame `duration` is MILLISECONDS (imageio ≥2.33 removed `fps=`; passing it
   raises DeprecationWarning AND overwrites `duration` with `1000/fps`). Pillow
@@ -74,8 +82,8 @@ config, algo_config, *, seed=22, ...)` — env first. Import from full module pa
   on CPU (the protocol is a CPU throughput comparison; this box's RTX 4080
   can run CUDA, but these numbers stay CPU-only). Experiments:
   A = env scaling (N=1..16, sync, warmup 16k excluded + measure 100k transitions,
-  5 reps), B = worker scaling (N=8, W=1..8, `MultiSyncCollector`; zeroRL sync-only,
-  SB3 W∈{1,N}), C/D = PPO training protocols (fixed 2048 steps/env vs fixed global
+  5 reps), B = worker scaling (N=8, W=1..8, `MultiSyncCollector`; zeroRL W∈{1,N}
+  (sync / async), SB3 W∈{1,N}), C/D = PPO training protocols (fixed 2048 steps/env vs fixed global
   2048; exact 262,144-transition budget, 3 reps) driven by
   `benchmarks/scalability/run.py --experiment {A,B,C,D}`. Raw rows land in
   `results/*.jsonl` (gitignored, schema in `results_schema.py`); figures/report via

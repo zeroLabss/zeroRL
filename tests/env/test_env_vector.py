@@ -1,11 +1,75 @@
 """Integration tests for vectorize_env (zerorl.functions)."""
 
+import multiprocessing
 import numpy as np
 import pytest
 import gymnasium as gym
-from gymnasium.vector import SyncVectorEnv, AutoresetMode
+from gymnasium.vector import AsyncVectorEnv, SyncVectorEnv, AutoresetMode
+from gymnasium.wrappers import TimeLimit
 from zerorl.helpers.env import BaseEnv
-from zerorl.functions import vectorize_env
+from zerorl.functions import get_last_obs, vectorize_env
+import torch
+
+
+def _child_pids() -> set[int]:
+    return {p.pid for p in multiprocessing.active_children()}
+
+
+class CrashOnSecondStep(gym.Env):
+    metadata = {"render_modes": []}
+
+    def __init__(self) -> None:
+        self.observation_space = gym.spaces.Box(-1.0, 1.0, (2,), dtype=np.float32)
+        self.action_space = gym.spaces.Discrete(2)
+        self._n = 0
+
+    def reset(self, *, seed=None, options=None):
+        super().reset(seed=seed)
+        self._n = 0
+        return np.zeros(2, dtype=np.float32), {}
+
+    def step(self, action):
+        self._n += 1
+        if self._n >= 2:
+            raise RuntimeError("worker exploded")
+        return np.zeros(2, dtype=np.float32), 0.0, False, False, {}
+
+    def close(self) -> None:
+        pass
+
+
+def _make_timelimit_cartpole():
+    return TimeLimit(gym.make("CartPole-v1"), max_episode_steps=2)
+
+
+class _TaggedCartPole(gym.Wrapper):
+    def __init__(self, tag: int) -> None:
+        super().__init__(gym.make("CartPole-v1"))
+        self.tag = tag
+
+    def reset(self, *, seed=None, options=None):
+        obs, info = self.env.reset(seed=seed, options=options)
+        tagged = np.array(obs, copy=True)
+        tagged[0] = float(self.tag)
+        return tagged, info
+
+
+class _CounterCartPoleFactory:
+    def __init__(self) -> None:
+        self.i = 0
+
+    def __call__(self):
+        tag = self.i
+        self.i += 1
+        return _TaggedCartPole(tag)
+
+
+def _make_tagged_cartpole_0():
+    return _TaggedCartPole(0)
+
+
+def _make_tagged_cartpole_1():
+    return _TaggedCartPole(1)
 
 
 class CustomCartPole(BaseEnv):
@@ -106,3 +170,90 @@ class TestVectorizeEnvInteraction:
 
             assert obs.shape == (self.num_envs, 4)
             assert reward.shape == (self.num_envs,)
+
+
+class TestAsyncVectorizeEnv:
+    def test_async_returns_async_vector_env(self) -> None:
+        env = vectorize_env("CartPole-v1", num_envs=2, async_envs=True)
+        try:
+            assert isinstance(env, AsyncVectorEnv)
+            assert env.metadata["autoreset_mode"] == AutoresetMode.SAME_STEP
+            assert env.effective_config()["async_envs"] is True
+        finally:
+            env.close()
+
+    def test_sync_counter_factory_keeps_call_order(self) -> None:
+        env = vectorize_env(_CounterCartPoleFactory(), num_envs=2)
+        try:
+            obs, _ = env.reset(seed=[0, 1])
+            assert obs[0, 0] == 0.0
+            assert obs[1, 0] == 1.0
+        finally:
+            env.close()
+
+    def test_async_counter_factory_keeps_call_order(self) -> None:
+        env = vectorize_env(_CounterCartPoleFactory(), num_envs=2, async_envs=True)
+        try:
+            obs, _ = env.reset(seed=[0, 1])
+            assert obs[0, 0] == 0.0
+            assert obs[1, 0] == 1.0
+        finally:
+            env.close()
+
+    def test_async_sequence_factories_keep_distinct_tags(self) -> None:
+        env = vectorize_env(
+            [_make_tagged_cartpole_0, _make_tagged_cartpole_1],
+            num_envs=2, async_envs=True)
+        try:
+            obs, _ = env.reset(seed=[0, 1])
+            assert obs[0, 0] == 0.0
+            assert obs[1, 0] == 1.0
+        finally:
+            env.close()
+
+    def test_async_reset_step_are_batched(self) -> None:
+        env = vectorize_env("CartPole-v1", num_envs=2, async_envs=True)
+        try:
+            obs, _ = env.reset(seed=[0, 1])
+            assert obs.shape == (2, 4)
+            obs, reward, terminated, truncated, info = env.step(env.action_space.sample())
+            assert obs.shape == (2, 4)
+            assert reward.shape == (2,)
+            assert terminated.shape == (2,)
+            assert truncated.shape == (2,)
+        finally:
+            env.close()
+
+    def test_async_close_reaps_workers(self) -> None:
+        before = _child_pids()
+        env = vectorize_env("CartPole-v1", num_envs=2, async_envs=True)
+        try:
+            env.reset(seed=[0, 1])
+        finally:
+            env.close()
+        assert _child_pids() <= before
+
+    def test_async_timelimit_exposes_final_obs(self) -> None:
+        env = vectorize_env(_make_timelimit_cartpole, num_envs=2, async_envs=True)
+        try:
+            env.reset(seed=[0, 1])
+            env.step(env.action_space.sample())
+            _obs, _rew, _term, truncated, info = env.step(env.action_space.sample())
+            assert truncated.all()
+            last = get_last_obs(info, 2, (4,), torch.device("cpu"))
+            assert last is not None
+            assert last.shape == (2, 4)
+        finally:
+            env.close()
+
+    def test_async_worker_crash_raises_and_reaps(self) -> None:
+        before = _child_pids()
+        env = vectorize_env(CrashOnSecondStep, num_envs=2, async_envs=True)
+        try:
+            env.reset()
+            env.step(env.action_space.sample())
+            with pytest.raises(RuntimeError, match="worker exploded"):
+                env.step(env.action_space.sample())
+        finally:
+            env.close()
+        assert _child_pids() <= before

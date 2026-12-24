@@ -1,6 +1,7 @@
 """Unit tests for BaseTrain (zerorl.helpers.train)."""
 
 import math
+import multiprocessing
 import pytest
 import os
 import torch
@@ -21,7 +22,7 @@ from zerorl.helpers.train import BaseTrain
 from zerorl.logger import PhaseMetrics
 from torch.optim.lr_scheduler import LambdaLR
 from zerorl.functions import vectorize_env, set_seed
-from gymnasium.vector import SyncVectorEnv
+from gymnasium.vector import AsyncVectorEnv, SyncVectorEnv
 from zerorl.debug import RLSanityError
 from zerorl.algorithms.ppo import easy_train_ppo
 
@@ -117,6 +118,21 @@ class TestBaseTrainInit:
         assert trainer.config is cfg
         assert trainer.algo_config is algo_cfg
         env.close()
+
+    def test_async_envs_wraps_raw_id_as_async_vector_env(self, tmp_path: Path) -> None:
+        agent = MockAgent(4, 2)
+        buf = Buffer(capacity=10, num_envs=2, schema={"state": (4,)},
+                     device=torch.device("cpu"))
+        cfg = _make_train_config(tmp_path, torch.device("cpu"))
+        cfg.async_envs = True
+        cfg.num_envs = 2
+        trainer = BaseTrain(agent, "CartPole-v1", buf, _mock_update_weights, cfg, AlgoConfig())
+        try:
+            assert isinstance(trainer.env, AsyncVectorEnv)
+            assert trainer.env.effective_config()["async_envs"] is True
+            assert trainer.num_envs == 2
+        finally:
+            trainer.env.close()
 
 
 class TestBaseTrainContract:
@@ -393,9 +409,52 @@ class TestBaseTrainTrain:
                             cfg, AlgoConfig(), require_buffer_size=100)
         counter: list[int] = []
         trainer.update_weights = _make_counting_update_weights(counter)
-        with pytest.raises(EmptyBufferError):
-            trainer.train(use_wandb=False, use_tb=False)
+        closed = {"env": False, "logger": False}
+        original_close = env.close
+
+        def _mark_closed():
+            closed["env"] = True
+            original_close()
+
+        env.close = _mark_closed  # type: ignore[method-assign]
+        with patch("zerorl.helpers.train.create_logger") as mock_create:
+            log = MagicMock()
+            log.close.side_effect = lambda: closed.__setitem__("logger", True)
+            mock_create.return_value = log
+            with pytest.raises(EmptyBufferError):
+                trainer.train(use_wandb=False, use_tb=False)
+        assert closed["env"] is True
+        assert closed["logger"] is True
         env.close()
+
+    def test_train_exception_reaps_async_workers(self, tmp_path: Path) -> None:
+        before = {proc.pid for proc in multiprocessing.active_children()}
+        agent = MockAgent(4, 2)
+        cfg = _make_train_config(tmp_path, torch.device("cpu"))
+        cfg.async_envs = True
+        cfg.num_envs = 2
+        cfg.rollout_steps = 4
+        cfg.timestamp = 8
+        buf = Buffer(
+            capacity=cfg.rollout_steps, num_envs=cfg.num_envs,
+            schema={"state": (4,), "reward": (), "terminated": (),
+                    "action": (), "log_prob": (), "entropy": (),
+                    "value": (), "truncated": ()},
+            device=cfg.device,
+        )
+        trainer = BaseTrain(agent, "CartPole-v1", buf, _mock_update_weights,
+                            cfg, AlgoConfig())
+
+        def _boom() -> None:
+            raise RuntimeError("rollout boom")
+
+        trainer.rollout_phase = _boom  # type: ignore[method-assign]
+        with pytest.raises(RuntimeError, match="rollout boom"):
+            trainer.train(use_wandb=False, use_tb=False)
+        after = {proc.pid for proc in multiprocessing.active_children()}
+        assert after <= before
+        with pytest.raises(Exception):
+            trainer.env.reset()
 
     @pytest.mark.gpu
     def test_train_logs_to_wandb(self, tmp_path: Path, device: torch.device) -> None:
@@ -1292,6 +1351,30 @@ class TestBaseTrainEvals:
         assert "evals/mean_return" not in logged_keys
         assert "evals/std_return" not in logged_keys
         env.close()
+
+    def test_async_evals_log_metrics(self, tmp_path: Path) -> None:
+        agent = MockAgent(4, 2)
+        cfg = _make_train_config(tmp_path, torch.device("cpu"))
+        cfg.async_envs = True
+        cfg.num_envs = 2
+        cfg.rollout_steps = 8
+        cfg.timestamp = 16
+        buf = Buffer(
+            capacity=cfg.rollout_steps, num_envs=cfg.num_envs,
+            schema={"state": (4,), "reward": (), "terminated": (),
+                    "action": (), "log_prob": (), "entropy": (),
+                    "value": (), "truncated": (), "final_value": ()},
+            device=cfg.device,
+        )
+        trainer = BaseTrain(agent, "CartPole-v1", buf, _mock_update_weights,
+                            cfg, AlgoConfig(), evals=1, require_buffer_size=4)
+        with patch("wandb.init"), patch("wandb.log") as mock_log:
+            trainer.train(use_wandb=True, use_tb=False)
+        logged_keys: set[str] = set()
+        for call in mock_log.call_args_list:
+            logged_keys.update(call.args[0].keys())
+        assert "evals/mean_return" in logged_keys
+        assert "evals/std_return" in logged_keys
 
 
 class TestBaseTrainSeedsPropagation:

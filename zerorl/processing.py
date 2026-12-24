@@ -5,20 +5,24 @@ for preprocessing observations before feeding them to the agent.
 """
 
 import torch
+from torch import nn
 from torch import Tensor
 from zerorl.compiler import fast_compile
 
 
-class NormMeanStd:
+class NormMeanStd(nn.Module):
     """Running mean/std normalizer using Welford's online algorithm.
 
     Tracks mean and variance incrementally as new data arrives.
     Call update() to feed new batches, then normalize() to normalize.
     """
 
+    mean: Tensor
+    var: Tensor
+    count: float
+
     def __init__(self,
                  shape: tuple[int,...],
-                 device: torch.device = torch.device("cpu"),
                  epsilon: float = 1e-4):
         """Initialize normalizer.
 
@@ -27,10 +31,10 @@ class NormMeanStd:
             device: Torch device to allocate tensors on.
             epsilon: Initial count for numerical stability.
         """
-        self.mean = torch.zeros(shape, device=device)
-        self.var = torch.ones(shape, device=device)
-        self.count = epsilon
-
+        super().__init__()
+        self.register_buffer("mean", torch.zeros(shape))
+        self.register_buffer("var", torch.ones(shape))
+        self.register_buffer("count", torch.tensor(epsilon))
 
     def update(self, x: Tensor):
         """Update running statistics with a new batch of observations.
@@ -38,6 +42,7 @@ class NormMeanStd:
         Args:
             x: Batch of observations, shape (batch_size, *shape).
         """
+        x = x.to(self.mean.device)
         if x.dim() == 1: x = x.unsqueeze(0)
         batch_mean = x.mean(dim=0)
         batch_var = x.var(dim=0, correction=0)

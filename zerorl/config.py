@@ -4,6 +4,8 @@ Provides AlgoConfig (mutable hyperparameters) and TrainConfig (mutable
 training settings with computed fields).
 """
 
+import time
+import uuid
 import torch
 from dataclasses import dataclass
 
@@ -26,6 +28,7 @@ class TrainConfig:
     """
     model_name: str
     project_name: str
+    demo_name: str = ""
     model_save_path: str = ".checkpoints"
     timestamp: int = 1_000_000
     rollout_steps: int = 2048
@@ -64,6 +67,19 @@ class TrainConfig:
                 "TrainConfig.model_path is read-only: it is derived from "
                 "model_name and model_save_path. "
                 "Set TrainConfig.model_name or TrainConfig.model_save_path instead.")
+
+    @property
+    def demo_path(self):
+        """Checkpoint path: "{model_save_path}/{demo_name}/{run_id}"."""
+        run_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}"
+        return f"{self.model_save_path}/{self.demo_name}/{run_id}"
+
+    @demo_path.setter
+    def demo_path(self, value: str) -> None:
+        raise AttributeError(
+                "TrainConfig.demo_path is read-only: it is derived from "
+                "demo_name and model_save_path. "
+                "Set TrainConfig.demo_name or TrainConfig.model_save_path instead.")
 
 
 @dataclass

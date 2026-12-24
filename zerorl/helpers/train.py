@@ -80,8 +80,9 @@ class BaseTrain:
         super().__init__()
         torch.set_float32_matmul_precision('high')
         self.config = config
+        self.device = self.config.device
         self.num_envs = self.config.num_envs
-        self.agent = agent.to(self.config.device)
+        self.agent = agent.to(self.device)
         assert_agent_contract(self.agent,
                         {"get_action": "Your agent should have the method `get_action`"})
         self.env = env
@@ -111,12 +112,11 @@ class BaseTrain:
         self.seeds = derive_env_seeds(22, self.num_envs) if seeds is None else seeds
         self.eval_seeds = derive_env_seeds(42, self.num_envs) if eval_seeds is None else eval_seeds
         self.require_buffer_size = require_buffer_size
-        self.normalizer = NormMeanStd(self.obs_shape, config.device) if self.config.normalize else None
+        self.normalizer = NormMeanStd(self.obs_shape) if self.config.normalize else None
         self.current_episode_reward: Tensor | None = None
         self.episode_rewards: list[float] = []
         self.env_device = getattr(self.env, "device", "cpu")
         self.debug = self.config.debug
-        self.device = self.config.device
 
         if self.debug:
             sys.stderr.write("\033[96mzeroRL DEBUG MODE ENABLED. torch.compile is disabled.\033[0m\n")
@@ -287,7 +287,7 @@ class BaseTrain:
                             "\n\033[93m [DEBUG ALERT] Model weights did not change after update_weights()!\n"
                             "Did you forget to call `optimizer.step()` in your update function ?\033[0m\n"
                             )
-               
+
             if is_profile:
                 profile_data = profiler.end_phase()
                 self._log_profile_metrics(step, profile_data)

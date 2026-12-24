@@ -20,7 +20,7 @@ import time
 import uuid
 import torch
 from torch.utils.data import DataLoader
-from zerorl.algorithms.bc.bc import bc_func
+from zerorl.algorithms.bc import bc_func
 from zerorl.algorithms.ppo import easy_train_ppo
 from zerorl.config import AlgoConfig, TrainConfig
 from zerorl.helpers.factory import ActorCriticAgent

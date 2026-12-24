@@ -10,7 +10,7 @@ from zerorl.compiler import fast_compile
 from zerorl.config import AlgoConfig
 
 
-def metric_diganostic(dist: Tensor, logits: Tensor, actions:Tensor, eps: float = 0.05) -> dict[str, Tensor]:
+def metric_diagnostic(dist: Tensor, logits: Tensor, actions:Tensor, eps: float = 0.05) -> dict[str, Tensor]:
     metrics: dict[str, Tensor] = {}
     if isinstance(dist, torch.distributions.Categorical):
         pred = torch.argmax(logits, dim=-1)
@@ -26,7 +26,7 @@ def metric_diganostic(dist: Tensor, logits: Tensor, actions:Tensor, eps: float =
     return metrics
 
 
-def bc_loss(agent: BaseAgent, params: dict, buffers: dict, data: dict) -> dict[str, Tensor]:
+def bc_loss(agent: BaseAgent, params: dict, buffers: dict, data: dict, metric_func: Callable = metric_diagnostic) -> dict[str, Tensor]:
     states = data["states"]
     actions = data["actions"]
     output = torch.func.functional_call(agent, (params, buffers), (states, ))
@@ -35,7 +35,7 @@ def bc_loss(agent: BaseAgent, params: dict, buffers: dict, data: dict) -> dict[s
     log_prob = dist.log_prob(actions)
     if log_prob.ndim > 1: log_prob = log_prob.sum(dim=-1)
     metrics: dict = {"loss": -log_prob.mean()}
-    metrics.update(metric_diganostic(dist, logits, actions))
+    metrics.update(metric_func(dist, logits, actions))
     return metrics
 
 

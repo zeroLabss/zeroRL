@@ -356,7 +356,7 @@ def run_immediate(
         timestamp=timestamp,
         rollout_steps=rollout_steps,
         num_envs=num_envs,
-        device=device
+        device=torch.device(device)
     )
     algo_cfg = AlgoConfig(
         lr=3e-4,
@@ -372,7 +372,7 @@ def run_immediate(
     env = vectorize_env(Hopper2D, num_envs=cfg.num_envs)
     obs_dim, act_dim, obs_n, act_n, is_discrete = get_obs_act(env)
     agent = ActorCriticAgent(obs_n, act_n, is_discrete, hidden_layer).to(cfg.device)
-    normalizer = NormMeanStd(obs_dim, device=cfg.device)
+    normalizer = NormMeanStd(obs_dim).to(cfg.device)
 
     if resume_path is not None:
         ckpt = torch.load(resume_path, map_location=cfg.device, weights_only=False)
@@ -497,7 +497,7 @@ def main() -> None:
     parser.add_argument(
         "--device",
         choices=("cpu", "cuda"),
-        default="cuda" if torch.cuda.is_available() else "cpu",
+        default="cpu",
     )
     parser.add_argument("--timestamp", type=int, default=5_000_000)
     parser.add_argument("--num-envs", type=int, default=16)

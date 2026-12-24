@@ -149,11 +149,15 @@ class TestRecurrentTraining:
         assert any(not torch.equal(before[k], after[k]) for k in before if k.startswith("rnn"))
         result = evaluate_policy(trainer.env, trainer.agent, [0], None, False, device)
         assert len(result["returns"]) == 1
-        trainer.try_agent(gif_path=str(tmp_path / "gif"))
-        assert (tmp_path / "gif_0.gif").is_file()
         longer = _trainer(tmp_path, rnn, env=env, device=device, updates=3)
         longer.train(resume_file="ck")
         assert torch.load(tmp_path / "ck.pt", map_location="cpu")["step"] == 2
+
+    def test_try_agent_writes_gif(self, tmp_path, rnn) -> None:
+        pytest.importorskip("pygame")  # CartPole rendering; absent from the GPU CI runner
+        trainer = _trainer(tmp_path, rnn)
+        trainer.try_agent(gif_path=str(tmp_path / "gif"))
+        assert (tmp_path / "gif_0.gif").is_file()
 
 
 class TestEvalObservations:

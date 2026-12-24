@@ -16,7 +16,7 @@ Generated results/report: `results/` (gitignored) → `results/REPORT.md`,
 | Exp | What varies | Budget per run | Reps | Frameworks |
 |---|---|---|---|---|
 | A | env count N ∈ {1,2,4,8,16}, single process | warmup 16,000 (excluded) + measure 100,000 transitions | 5 seeds | zeroRL, SB3, TorchRL |
-| B | workers W ∈ {1,2,4,8} at fixed N=8 | same as A | 5 seeds | zeroRL: W=1 only (sync-only); SB3: W=1 (Dummy), W=N (Subproc); TorchRL: all W (`MultiSyncCollector`) |
+| B | workers W ∈ {1,2,4,8} at fixed N=8 | same as A | 5 seeds | zeroRL: W=1 (Sync) and W=N (Async); SB3: W=1 (Dummy), W=N (Subproc); TorchRL: all W |
 | C | N, fixed **2048 steps/env** per rollout (global batch 2048·N, updates 128/N) | exactly 262,144 PPO transitions | 3 seeds | all three |
 | D | N, fixed **global rollout 2048** (steps/env 2048/N, updates 128) | exactly 262,144 PPO transitions | 3 seeds | all three |
 

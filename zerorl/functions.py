@@ -9,14 +9,16 @@ import os
 import sys
 import copy
 import random
+import multiprocessing
+import cloudpickle
 import gymnasium as gym
 import torch
 import numpy as np
 import imageio
-from typing import Any, Callable
+from typing import Any, Callable, Sequence, cast
 from gymnasium import spaces
 from gymnasium.wrappers import AtariPreprocessing, FrameStackObservation
-from gymnasium.vector import AutoresetMode, SyncVectorEnv
+from gymnasium.vector import AutoresetMode, AsyncVectorEnv, SyncVectorEnv, VectorEnv
 from torch import Tensor
 from torch.nn import Parameter
 from zerorl.helpers.agent import BaseAgent
@@ -36,7 +38,7 @@ ATARI_PREPROCESS: dict[str, Any] = dict(
     grayscale_newaxis = False,
     scale_obs = False)
 
-def vectorize_env(env_spec: str | Callable | BaseEnv,
+def vectorize_env(env_spec: str | Callable | BaseEnv | Sequence[str | Callable | BaseEnv],
                   *,
                   num_envs: int = 1,
                   atari_preprocess: dict | None = None,
@@ -44,12 +46,35 @@ def vectorize_env(env_spec: str | Callable | BaseEnv,
                   extra_wrappers: list[tuple[type, dict]] | None = None,
                   env_kwargs: dict | None = None,
                   render_mode: str | None = None,
-                  autoreset_mode: AutoresetMode = AutoresetMode.SAME_STEP
-                  ) -> SyncVectorEnv:
-    """Wrap an env spec into a SyncVectorEnv with SAME_STEP autoreset.
+                  autoreset_mode: AutoresetMode = AutoresetMode.SAME_STEP,
+                  async_envs: bool = False
+                  ) -> SyncVectorEnv | AsyncVectorEnv:
+    """Wrap an env spec into a vector env with SAME_STEP autoreset.
+
+    ``async_envs=False`` (default) builds a ``SyncVectorEnv``.
+    ``async_envs=True`` builds an ``AsyncVectorEnv`` (one worker process
+    per env). On Windows and macOS, multiprocessing uses spawn, so
+    ``async_envs=True`` requires the usual ``if __name__ == "__main__":``
+    guard around the training entry point. On Linux, workers start with
+    ``forkserver`` when that method exists, so the parent can initialize
+    Torch threads or CUDA before the workers launch.
+
+    Parent-side ``effective_config()["rebuild"]`` records enough metadata
+    to reconstruct a single eval env after ``close()``, including for
+    AsyncVectorEnv (no live workers, no ``get_attr`` of unwrapped envs).
+    Eval rebuild uses the first spec, matching the historical
+    ``envs[0]`` contract.
+
+    A single callable is valid in both modes: sync calls it once per env
+    in order, and async replays that same call order inside each worker
+    so a stateful factory still assigns distinct per-env identity.
+    A sequence remains available when each env needs its own factory.
+    Async callables are snapshotted so Gymnasium's parent dummy env
+    cannot mutate the factory that workers later unpickle.
 
     Args:
-        env_spec: Gymnasium env ID string, BaseEnv class/instance, or callable.
+        env_spec: Gymnasium env ID string, BaseEnv class/instance, callable,
+            or a sequence of those (one spec per env).
         num_envs: Number of parallel environments.
         render_mode: Render mode for the environment.
         atari_preprocess: AtariPreprocessing kwargs for ALE/ envs.
@@ -57,15 +82,37 @@ def vectorize_env(env_spec: str | Callable | BaseEnv,
             AUTO: stack 4 frames only for ALE/ Atari envs (their standard
             protocol) and leave every other env's observations untouched;
             pass an int to opt in for non-Atari envs explicitly.
+        async_envs: If True, run one worker process per env.
 
     Returns:
-        SyncVectorEnv wrapping num_envs independent copies.
+        SyncVectorEnv, or AsyncVectorEnv when async_envs=True, wrapping
+        num_envs independent copies.
     """
     is_atari = False
     atari_kwargs = dict(ATARI_PREPROCESS)
     atari_kwargs.update(atari_preprocess or {})
     extra_wrappers = list(extra_wrappers or [])
     env_kwargs = dict(env_kwargs or {})
+
+    if isinstance(env_spec, (list, tuple)):
+        if len(env_spec) != num_envs:
+            raise ValueError(
+                f"num_envs ({num_envs}) must equal len(env_spec) ({len(env_spec)})"
+            )
+        specs: list[str | Callable | BaseEnv] = list(env_spec)
+    else:
+        specs = [cast(str | Callable | BaseEnv, env_spec)] * num_envs
+
+    if async_envs:
+        worker_specs = _async_worker_specs(env_spec, specs)
+    else:
+        worker_specs = specs
+
+    # Parent-side Atari detection: AsyncVectorEnv runs factories in workers,
+    # so is_atari / frameskip must be set here for effective_config().
+    if any(isinstance(spec, str) and spec.startswith("ALE/") for spec in worker_specs):
+        is_atari = True
+        env_kwargs.setdefault("frameskip", 1)
 
     def _ensure_ale_registered():
         try:
@@ -74,21 +121,18 @@ def vectorize_env(env_spec: str | Callable | BaseEnv,
         except ImportError:
             pass
 
-    def make_env_fn() -> Callable:
+    def make_env_fn(spec: str | Callable | BaseEnv) -> Callable:
         def _init():
-            if isinstance(env_spec, str):
-                if env_spec.startswith("ALE/"):
+            if isinstance(spec, str):
+                if spec.startswith("ALE/"):
                     _ensure_ale_registered()
-                    nonlocal is_atari
-                    env_kwargs.setdefault("frameskip", 1)
-                    is_atari = True
-                env = gym.make(env_spec, render_mode = render_mode, **env_kwargs)
-            elif isinstance(env_spec, type):
-                env = env_spec()
-            elif callable(env_spec):
-                env = env_spec()
+                env = gym.make(spec, render_mode = render_mode, **env_kwargs)
+            elif isinstance(spec, type):
+                env = spec()
+            elif callable(spec):
+                env = spec()
             else:
-                env = copy.deepcopy(env_spec)
+                env = copy.deepcopy(spec)
 
             if is_atari:
                 env = AtariPreprocessing(env, **atari_kwargs)
@@ -102,7 +146,19 @@ def vectorize_env(env_spec: str | Callable | BaseEnv,
             return env
         return _init
 
-    venv = gym.vector.SyncVectorEnv([make_env_fn() for _ in range(num_envs)], autoreset_mode=autoreset_mode)
+    env_fns = [make_env_fn(spec) for spec in worker_specs]
+    if async_envs:
+        venv: SyncVectorEnv | AsyncVectorEnv = AsyncVectorEnv(
+            env_fns,
+            autoreset_mode=autoreset_mode,
+            context=_async_mp_context(),
+        )
+    else:
+        venv = SyncVectorEnv(env_fns, autoreset_mode=autoreset_mode)
+
+    rebuild = _rebuild_recipe(specs[0], env_kwargs=env_kwargs, render_mode=render_mode)
+    _cache_rebuild_from_vector_env(venv, rebuild, render_mode=render_mode)
+
     effective_config = {
         "env_spec": str(env_spec),
         "num_envs": num_envs,
@@ -112,8 +168,10 @@ def vectorize_env(env_spec: str | Callable | BaseEnv,
         "frame_stack": frame_stack if frame_stack is not None else (4 if is_atari else None),
         "extra_wrappers": [(w.__name__, dict(k)) for w, k in extra_wrappers],
         "autoreset_mode": autoreset_mode.name,
+        "async_envs": async_envs,
+        "rebuild": rebuild,
     }
-    venv.effective_config = lambda: dict(effective_config)
+    setattr(venv, "effective_config", lambda: dict(effective_config))
     return venv
 
 
@@ -155,24 +213,234 @@ def deterministic_action(agent: BaseAgent, state: Tensor) -> Tensor:
         return torch.argmax(logits, dim=-1)
     return dist.mean
 
+def _async_worker_specs(
+    env_spec: str | Callable | BaseEnv | Sequence[str | Callable | BaseEnv],
+    specs: list[str | Callable | BaseEnv],
+) -> list[str | Callable | BaseEnv]:
+    """Build one picklable factory per async worker.
+
+    A single callable or class is replayed so worker ``i`` keeps the env
+    that SyncVectorEnv would have built on call ``i``. A sequence already
+    names one spec per env, so each item is only snapshotted.
+    """
+    if not isinstance(env_spec, (list, tuple)) and callable(env_spec):
+        payload = cloudpickle.dumps(env_spec)
+        return [_replay_async_spec(payload, index) for index in range(len(specs))]
+    return [_reentrant_async_spec(spec) for spec in specs]
+
+
+def _replay_async_spec(payload: bytes, index: int) -> Callable:
+    """Return the env produced by call ``index`` of a fresh factory copy.
+
+    Async workers cannot share a counter. Replaying from a snapshot keeps
+    construction order identical to the sync path, including after
+    Gymnasium builds its parent dummy env from ``env_fns[0]``.
+    """
+    def _fresh() -> Any:
+        factory = cloudpickle.loads(payload)
+        env = None
+        for _ in range(index + 1):
+            if env is not None:
+                close = getattr(env, "close", None)
+                if callable(close):
+                    close()
+            env = factory()
+        return env
+
+    return _fresh
+
+
+def _reentrant_async_spec(spec: str | Callable | BaseEnv) -> str | Callable | BaseEnv:
+    """Give each async worker a factory that cannot share mutable state.
+
+    AsyncVectorEnv constructs ``env_fns[0]()`` in the parent before workers
+    start. Snapshotting callables keeps that dummy call from advancing a
+    shared counter that workers later unpickle.
+    """
+    if isinstance(spec, (str, type)) or not callable(spec):
+        return spec
+    payload = cloudpickle.dumps(spec)
+
+    def _fresh() -> Any:
+        return cloudpickle.loads(payload)()
+
+    return _fresh
+
+
+def _spec_make_kwargs(spec: Any, *,
+                      render_mode: str | None = None) -> dict[str, Any] | None:
+    if spec is None or getattr(spec, "id", None) is None:
+        return None
+    kwargs = dict(getattr(spec, "kwargs", None) or {})
+    max_episode_steps = getattr(spec, "max_episode_steps", None)
+    if max_episode_steps is not None:
+        kwargs["max_episode_steps"] = max_episode_steps
+    kwargs.pop("disable_env_checker", None)
+    if render_mode is not None:
+        kwargs["render_mode"] = render_mode
+    return kwargs
+
+
+def _cache_rebuild_from_spec(rebuild: dict[str, Any], spec: Any, *,
+                             render_mode: str | None = None) -> bool:
+    kwargs = _spec_make_kwargs(spec, render_mode=render_mode)
+    if kwargs is None:
+        return False
+    rebuild.clear()
+    rebuild["kind"] = "id"
+    rebuild["id"] = spec.id
+    rebuild["kwargs"] = kwargs
+    rebuild["probed"] = True
+    return True
+
+
+def _cache_rebuild_from_vector_env(venv: SyncVectorEnv | AsyncVectorEnv,
+                                   rebuild: dict[str, Any], *,
+                                   render_mode: str | None = None) -> None:
+    """Fill rebuild from an already constructed sub-env when possible."""
+    spec = None
+    if hasattr(venv, "envs"):
+        spec = getattr(venv.envs[0], "spec", None)
+    elif hasattr(venv, "get_attr"):
+        try:
+            specs = venv.get_attr("spec")
+        except Exception:
+            specs = None
+        if specs:
+            spec = specs[0]
+    if _cache_rebuild_from_spec(rebuild, spec, render_mode=render_mode):
+        return
+    if spec is not None:
+        rebuild["probed"] = True
+
+
+def _async_mp_context() -> str | None:
+    """Start method for AsyncVectorEnv workers.
+
+    Linux's default is often ``fork``. ``BaseTrain`` may already have moved
+    the agent onto a device and started Torch threads, so ``forkserver`` is
+    preferred when the platform provides it. Windows and macOS keep spawn.
+    """
+    if sys.platform.startswith("linux"):
+        if "forkserver" in multiprocessing.get_all_start_methods():
+            return "forkserver"
+    return None
+
+
+def _rebuild_recipe(spec: str | Callable | BaseEnv, *,
+                    env_kwargs: dict, render_mode: str | None) -> dict[str, Any]:
+    """Parent-side metadata so eval can rebuild one env without live workers."""
+    if isinstance(spec, str):
+        kwargs = dict(env_kwargs)
+        kwargs.pop("disable_env_checker", None)
+        if render_mode is not None:
+            kwargs["render_mode"] = render_mode
+        return {"kind": "id", "id": spec, "kwargs": kwargs}
+    if isinstance(spec, type):
+        return {"kind": "class", "cls": spec}
+    if callable(spec):
+        return {"kind": "factory", "fn": spec}
+    env_spec = getattr(spec, "spec", None)
+    make_kwargs = _spec_make_kwargs(env_spec, render_mode=render_mode)
+    if make_kwargs is not None and env_spec is not None:
+        return {"kind": "id", "id": env_spec.id, "kwargs": make_kwargs}
+    root = getattr(spec, "unwrapped", spec)
+    return {"kind": "class", "cls": type(root)}
+
+
+def _resolve_from_rebuild(rebuild: dict[str, Any], *,
+                          render_mode: str | None = None) -> Any:
+    kind = rebuild.get("kind")
+    if kind == "id":
+        kwargs = dict(rebuild.get("kwargs") or {})
+        if render_mode is not None:
+            kwargs["render_mode"] = render_mode
+        env_id = rebuild["id"]
+        return lambda: gym.make(env_id, **kwargs)
+    if kind == "class":
+        return rebuild["cls"]
+    if kind == "factory":
+        return rebuild["fn"]
+    raise TypeError("cannot resolve env spec for vector env without sub-envs")
+
+
+def _probe_async_rebuild(rebuild: dict[str, Any]) -> None:
+    """Probe a factory or class once in the parent and cache spec.id.
+
+    Workers cannot round-trip ``unwrapped``, and the original factory or
+    wrapper class may wrap a registered env (TimeLimit, etc.). Instantiating
+    once in the parent, reading ``unwrapped.spec``, then closing the probe
+    lets later resolves rebuild with ``gym.make`` when an id exists. The
+    cached recipe also survives ``close()`` without live workers. Specs with
+    no usable id stay as the original class or callable.
+    """
+    kind = rebuild.get("kind")
+    if kind not in ("factory", "class") or rebuild.get("probed"):
+        return
+    ctor = rebuild.get("fn") if kind == "factory" else rebuild.get("cls")
+    if not callable(ctor):
+        rebuild["probed"] = True
+        return
+    probe_env = ctor()
+    try:
+        spec = getattr(probe_env, "spec", None)
+        if not _cache_rebuild_from_spec(rebuild, spec):
+            root = getattr(probe_env, "unwrapped", probe_env)
+            if not _cache_rebuild_from_spec(rebuild, getattr(root, "spec", None)):
+                rebuild["probed"] = True
+    finally:
+        close = getattr(probe_env, "close", None)
+        if callable(close):
+            close()
+
+
+def _resolve_from_env_rebuild(env: Any, *,
+                             render_mode: str | None = None) -> Any | None:
+    if not hasattr(env, "effective_config"):
+        return None
+    rebuild = env.effective_config().get("rebuild") or {}
+    if not rebuild:
+        return None
+    _probe_async_rebuild(rebuild)
+    return _resolve_from_rebuild(rebuild, render_mode=render_mode)
+
+
 def _resolve_env_spec(env: Any, *, render_mode: str | None = None) -> Any:
     """Resolve a vectorized env into a reusable spec for a fresh single env.
 
     Returns a zero-arg factory replaying the registry id + saved kwargs
-    (render_mode optionally forced), or the unwrapped env class when there is
-    no usable id — never a wrapper class, never a deepcopy (unsafe for a
-    closed MuJoCo sub-env).
+    (render_mode optionally forced), or the original class / zero-arg factory
+    when there is no usable id. A custom env without a registry id keeps its
+    wrappers, including ``TimeLimit``. Never a deepcopy (unsafe for a closed
+    MuJoCo sub-env), never a worker round-trip of ``unwrapped``.
+
+    A live registered ``spec.id`` on a SyncVectorEnv still wins. The live
+    spec is the wrapped sub-env, so ``TimeLimit`` horizons survive into
+    eval. Otherwise zeroRL rebuilds from parent-side
+    ``effective_config()["rebuild"]``, which also works after ``close()``.
+    Construction caches that recipe from an existing sub-env when it can,
+    so eval does not instantiate the training env again.
     """
     if not isinstance(env, gym.vector.VectorEnv):
         return env
-    root = getattr(env.envs[0], "unwrapped", env.envs[0])
-    spec = getattr(root, "spec", None)
-    if spec is None or spec.id is None:
-        return type(root)
-    kwargs = dict(spec.kwargs)
-    if render_mode is not None:
-        kwargs["render_mode"] = render_mode
-    return lambda: gym.make(spec.id, **kwargs)
+
+    root_type = None
+    if hasattr(env, "envs"):
+        sub = env.envs[0]
+        root = getattr(sub, "unwrapped", sub)
+        spec = getattr(sub, "spec", None) or getattr(root, "spec", None)
+        root_type = type(root)
+        kwargs = _spec_make_kwargs(spec, render_mode=render_mode)
+        if kwargs is not None and spec is not None:
+            env_id = spec.id
+            return lambda: gym.make(env_id, **kwargs)
+
+    resolved = _resolve_from_env_rebuild(env, render_mode=render_mode)
+    if resolved is not None:
+        return resolved
+    if root_type is not None:
+        return root_type
+    raise TypeError("cannot resolve env spec for vector env without sub-envs")
 
 #Eval Policy
 def evaluate_policy(env_spec: Any, agent: BaseAgent, seeds: list[int], normalizer: NormMeanStd | None, update: bool, device: torch.device):
@@ -509,11 +777,11 @@ def collect_dagger_round(env: Any, learner: BaseAgent, expert: BaseAgent,
                                       "seed": None if seed is None else seed + ep,
                                       "executed_by": "learner"})
 
-def get_obs_act(env: SyncVectorEnv) -> Any:
+def get_obs_act(env: VectorEnv | Any) -> Any:
     """Extract observation and action spaces from a vectorized environment.
 
     Args:
-        env: A SyncVectorEnv or compatible vectorized environment.
+        env: A SyncVectorEnv, AsyncVectorEnv, or compatible vectorized environment.
 
     Returns:
         5-tuple of (obs_shape, act_shape, obs_n, act_n, is_discrete).
@@ -545,7 +813,7 @@ def get_obs_act(env: SyncVectorEnv) -> Any:
         obs_n = int(np.prod(obs_dim.shape))  # type: ignore  # flat size (matches the name)
     return (obs_dim.shape, act_dim.shape, obs_n, act_n, is_discrete)
 
-def actions_limits(env: SyncVectorEnv, agent: BaseAgent) -> tuple[Any, Any] | None:
+def actions_limits(env: VectorEnv | Any, agent: BaseAgent) -> tuple[Any, Any] | None:
     """Return (low, high) clip bounds for Box action spaces, else None.
 
     Discrete spaces need no clipping, so None is returned for them.

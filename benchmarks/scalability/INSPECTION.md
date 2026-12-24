@@ -6,13 +6,13 @@ probes, not assumed.
 
 ## 1. zeroRL (this repository)
 
-- **Environment handling is synchronous and single-process only.**
+- **Environment handling defaults to synchronous SyncVectorEnv.**
   `vectorize_env` / `get_env` build `gym.vector.SyncVectorEnv` with
-  `AutoresetMode.SAME_STEP` (`zerorl/functions.py:50`). There is no
-  `AsyncVectorEnv`, `Subproc*`, or any multiprocessing path anywhere in
-  `zerorl/`.
-  → **Worker-scaling (Experiment B): zeroRL is `unsupported` for W ≥ 2.**
-    We do not invent a feature the framework does not have.
+  `AutoresetMode.SAME_STEP` by default. `async_envs=True` (and
+  `TrainConfig.async_envs=True`) selects `gym.vector.AsyncVectorEnv`,
+  one process per env, SAME_STEP.
+  → **Worker-scaling (Experiment B): zeroRL W=1 uses SyncVectorEnv;
+    W=N uses AsyncVectorEnv. Intermediate W is `unsupported`.**
 - **Collection**: `BaseTrain.rollout_phase()` (`zerorl/helpers/train.py:141`)
   is a Python loop of `rollout_steps` iterations; each iteration does
   batched `get_action` over N envs via `env_step`, episode bookkeeping,
@@ -94,7 +94,7 @@ probes, not assumed.
 | Sync single-process collection (Exp A) | zeroRL `rollout_phase` · SB3 `DummyVecEnv` + `SharedTrunkPolicy.forward_collection` (§4.1) · TorchRL `GymWrapper(SyncVectorEnv)` + `Collector(backend="direct")` |
 | Same policy + weights (collection) | `policy_reference.py`: one seeded shared-trunk MLP (argmax, discrete); per-framework adapters load identical tensors; equality asserted in tests |
 | Architecture (protocols C/D) | shared 64-64 Tanh trunk everywhere: zeroRL default agent; SB3 `SharedTrunkPolicy`; TorchRL custom shared module — ortho gains √2/0.01/1.0, one Adam each |
-| Worker mapping (Exp B) | W = env-executing worker processes; W=1 = in-process (sync); TorchRL sweeps W ∈ {1,2,4,8} at N=8 via `MultiSyncCollector`; SB3 only W=1 (Dummy) and W=N (Subproc); zeroRL only W=1 |
+| Worker mapping (Exp B) | W = env-executing worker processes; W=1 = in-process (sync); TorchRL sweeps W ∈ {1,2,4,8} at N=8 via `MultiSyncCollector`; SB3 only W=1 (Dummy) and W=N (Subproc); zeroRL W=1 (Sync) and W=N (Async) |
 | Transition counting | individual env transitions: every vectorized step counts N; TorchRL counts `prod(batch_size)` per yield; runtime `BudgetTracker` verifies actual == target or records the actual count + deviation flag (never relabels) |
 | Phases | `init` (env + policy + weight load + canonical restore) → `warmup` (16,000 transitions, excluded) → `boundary` (phase reset / collector construction, timed as `boundary_seconds`) → `measure` (100,000 transitions) |
 | What "collection" includes | **Uniform Exp A workload contract** (all three): one policy forward per transition computing BOTH heads + distribution → deterministic action → `log_prob(action)` → `entropy` → `value`, recorded with reward/dones in native storage (see §4.1). Adapter/storage overhead differences are documented, not hidden. |

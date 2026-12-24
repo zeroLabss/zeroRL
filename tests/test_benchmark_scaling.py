@@ -727,7 +727,7 @@ class TestWorkerHelpers:
     def test_supported_workers_mapping(self) -> None:
         from benchmarks.scalability.workers import supported_workers
 
-        assert supported_workers("zeroRL", 8) == {1}
+        assert supported_workers("zeroRL", 8) == {1, 8}
         assert supported_workers("SB3", 8) == {1, 8}
         assert supported_workers("TorchRL", 8) == {1, 2, 4, 8}
         assert supported_workers("TorchRL", 16) == {1, 2, 4, 8}
@@ -748,7 +748,7 @@ class TestWorkerHelpers:
         )
 
         cfg = CollectionConfig(warmup=800, measure=1600)
-        with pytest.raises(UnsupportedConfiguration, match="multi-process"):
+        with pytest.raises(UnsupportedConfiguration, match="one process per env"):
             run_b_collection("zeroRL", cfg, 2, seed=1)
         with pytest.raises(UnsupportedConfiguration, match="one process per env"):
             run_b_collection("SB3", cfg, 4, seed=1)
@@ -835,6 +835,29 @@ class TestWorkerSmoke:
         art = run_b_collection("zeroRL", self._cfg(), 1, seed=777)
         self._assert_exact(art)
         assert art["config_detail"]["seeds"] is not None
+        assert art["config_detail"]["vec_env"] == "SyncVectorEnv"
+
+    def test_zerorl_wn_runs_and_reaps_workers(self) -> None:
+        import multiprocessing
+        from benchmarks.scalability.workers import run_b_collection
+
+        before = {p.pid for p in multiprocessing.active_children()}
+        art = run_b_collection("zeroRL", self._cfg(), 8, seed=777)
+        self._assert_exact(art)
+        assert art["config_detail"]["vec_env"] == "AsyncVectorEnv"
+        after = {p.pid for p in multiprocessing.active_children()}
+        assert after <= before
+
+    def test_zerorl_wn_matches_w1_fingerprint(self) -> None:
+        from benchmarks.scalability.workers import run_b_collection
+
+        sync = run_b_collection("zeroRL", self._cfg(), 1, seed=777)
+        async_art = run_b_collection("zeroRL", self._cfg(), 8, seed=777)
+        self._assert_exact(sync)
+        self._assert_exact(async_art)
+        assert sync["config_detail"]["vec_env"] == "SyncVectorEnv"
+        assert async_art["config_detail"]["vec_env"] == "AsyncVectorEnv"
+        assert sync["fingerprint"] == async_art["fingerprint"]
 
     def test_sb3_subproc_exact_budget(self) -> None:
         pytest.importorskip("stable_baselines3")

@@ -219,8 +219,8 @@ def run_zerorl_ppo(cfg: PPOProtocolConfig, experiment: str, num_envs: int,
             _algo_config_from(cfg),
             agent=agent, seed=seed,
         )
-        # P6: train() closes env only on success (train.py:279); this closer
-        # covers the failure path (double close is guarded by gymnasium).
+        # P6: train() closes the env in ``finally``; this closer still covers
+        # a failure before ``train()`` (double close is guarded by gymnasium).
         lc.add("env", trainer.env.close)
         init_s = time.perf_counter() - t0
         lr_start, opt_ev = _lr_and_optimizer(trainer.optimizer)

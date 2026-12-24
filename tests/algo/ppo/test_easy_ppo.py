@@ -5,10 +5,11 @@ import torch
 import torch.nn as nn
 import gymnasium as gym
 from zerorl.algorithms.ppo.easy_ppo import easy_train_ppo
+from zerorl.functions import evaluate_policy
 from zerorl.helpers.train import BaseTrain
 from zerorl.helpers.agent import BaseAgent, eval_action
 from zerorl.config import TrainConfig, AlgoConfig
-from gymnasium.vector import SyncVectorEnv
+from gymnasium.vector import AsyncVectorEnv, SyncVectorEnv
 from zerorl.helpers.env import BaseEnv
 
 
@@ -132,3 +133,34 @@ class TestEasyTrainPpo:
         dist = train.agent.build_distribution(logits)
         assert isinstance(dist, torch.distributions.Normal)
         train.env.close()
+
+    def test_async_envs_builds_async_trainer(self, tmp_config) -> None:
+        tmp_config.async_envs = True
+        tmp_config.num_envs = 2
+        train = easy_train_ppo("CartPole-v1", config=tmp_config, algo_config=AlgoConfig())
+        try:
+            assert isinstance(train.env, AsyncVectorEnv)
+        finally:
+            train.env.close()
+
+    def test_async_train_runs_end_to_end(self, tmp_path, device) -> None:
+        cfg = TrainConfig(model_name="easy_async", model_save_path=str(tmp_path), project_name="test")
+        cfg.device = device
+        cfg.rollout_steps = 16
+        cfg.timestamp = 16 * 2 * 2  # 2 envs, 2 updates
+        cfg.num_envs = 2
+        cfg.async_envs = True
+        train = easy_train_ppo("CartPole-v1", config=cfg, algo_config=AlgoConfig(epochs=1))
+        try:
+            before = [param.detach().clone() for param in train.agent.parameters()]
+            train.train(use_wandb=False, use_tb=False)
+            assert any(
+                not torch.equal(old, new)
+                for old, new in zip(before, train.agent.parameters())
+            )
+            result = evaluate_policy(train.env, train.agent, seeds=[0],
+                                     normalizer=None, update=False,
+                                     device=cfg.device)
+            assert len(result["returns"]) == 1
+        finally:
+            train.env.close()

@@ -5,7 +5,7 @@ Provides convenience functions that wire together common RL components.
 
 import numpy as np
 import torch
-from typing import Callable
+from typing import Callable, Sequence
 from torch import nn
 from torch import Tensor
 from zerorl.functions import vectorize_env 
@@ -15,18 +15,24 @@ from zerorl.buffer import Buffer
 from zerorl.helpers.encoder import ObservationEncoder
 
 
-def get_env(env_id: str | Callable | BaseEnv, num_envs: int = 1, render_mode: str | None= None):
+def get_env(env_id: str | Callable | BaseEnv | Sequence[str | Callable | BaseEnv],
+            num_envs: int = 1, render_mode: str | None= None,
+            async_envs: bool = False):
     """Create a vectorized environment from a spec, class, or instance.
 
     Args:
-        env_id: Gymnasium env ID string, BaseEnv class/instance, or callable.
+        env_id: Gymnasium env ID string, BaseEnv class/instance, callable,
+            or a sequence of those (one spec per env).
         num_envs: Number of parallel environments.
         render_mode: Render mode for the environment.
+        async_envs: If True, run one worker process per env. A single
+            callable keeps the same per-env construction order as sync.
 
     Returns:
-        SyncVectorEnv with SAME_STEP autoreset.
+        SyncVectorEnv, or AsyncVectorEnv when async_envs=True, with SAME_STEP autoreset.
     """
-    return vectorize_env(env_id, num_envs = num_envs, render_mode = render_mode)
+    return vectorize_env(env_id, num_envs = num_envs, render_mode = render_mode,
+                         async_envs = async_envs)
 
 def get_actor_critic_buffer(state_space: tuple,
                             action_space: tuple,

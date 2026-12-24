@@ -84,9 +84,9 @@ class NormMeanStd(nn.Module):
         self.count = state_dict["count"].item()
 
 
-class NormMinMax:
+class NormMinMax(nn.Module):
     """Min-max normalizer that scales observations to a fixed range."""
-    def __init__(self, low: Tensor, high: Tensor, device: str = 'cpu'):
+    def __init__(self, low: Tensor, high: Tensor):
         """Initialize normalizer.
 
         Args:
@@ -94,9 +94,9 @@ class NormMinMax:
             high: Maximum values for each dimension.
             device: Torch device to allocate tensors on.
         """
-        self.low = low.to(device)
-        self.high = high.to(device)
-        self.scale = 1.0 / (self.high - self.low + 1e-8)
+        self.register_buffer("low", low.clone())
+        self.register_buffer("high", high.clone())
+        self.register_buffer("scale", 1.0 / (high - low + 1e-8))
 
     @fast_compile
     def normalize(self, x: Tensor):

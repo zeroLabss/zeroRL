@@ -19,11 +19,9 @@ class NormMeanStd(nn.Module):
 
     mean: Tensor
     var: Tensor
-    count: float
+    count: Tensor
 
-    def __init__(self,
-                 shape: tuple[int,...],
-                 epsilon: float = 1e-4):
+    def __init__(self, shape: tuple[int,...], epsilon: float = 1e-4):
         """Initialize normalizer.
 
         Args:
@@ -36,26 +34,28 @@ class NormMeanStd(nn.Module):
         self.register_buffer("var", torch.ones(shape))
         self.register_buffer("count", torch.tensor(epsilon))
 
+    @torch.no_grad()
     def update(self, x: Tensor):
         """Update running statistics with a new batch of observations.
 
         Args:
             x: Batch of observations, shape (batch_size, *shape).
         """
-        x = x.to(self.mean.device)
+        x = x.to(self.mean.device, dtype=self.mean.dtype)
         if x.dim() == 1: x = x.unsqueeze(0)
         batch_mean = x.mean(dim=0)
         batch_var = x.var(dim=0, correction=0)
         batch_count = x.shape[0]
-
-        delta = batch_mean - self.mean
         new_count = self.count + batch_count
-        self.mean += delta * batch_count / new_count
+        delta = batch_mean - self.mean
+        new_mean = self.mean + delta * batch_count / new_count
         m_a = self.var * self.count
         m_b = batch_var * batch_count
-        m2 = m_a + m_b + torch.square(delta) * self.count * batch_count / new_count
-        self.var = m2 / new_count
-        self.count =  new_count
+        correction = delta.square() * self.count * batch_count / new_count
+        new_var = (m_a + m_b + correction) / new_count
+        self.mean.copy_(new_mean)
+        self.var.copy_(new_var)
+        self.count.copy_(new_count)
 
 
     # NOTE: intentionally NOT compile-decorated — compiling this one-line
@@ -67,21 +67,8 @@ class NormMeanStd(nn.Module):
         """Normalize observations using current running statistics."""
         return (x - self.mean) / torch.sqrt(self.var + 1e-8)
 
-
-    def state_dict(self) -> dict[str, Tensor]:
-        """Return running statistics as a serializable dict."""
-        return  {
-                "mean": self.mean.clone(),
-                "var": self.var.clone(),
-                "count": torch.tensor(self.count, dtype=torch.float32)
-                }
-
-
-    def load_state_dict(self, state_dict: dict[str, Tensor]):
-        """Restore running statistics from a dict."""
-        self.mean  = state_dict["mean"].to(self.var.device)
-        self.var = state_dict["var"].to(self.var.device)
-        self.count = state_dict["count"].item()
+    def forward(self, x: Tensor) -> Tensor:
+        return self.normalize(x)
 
 
 class NormMinMax(nn.Module):
@@ -94,11 +81,18 @@ class NormMinMax(nn.Module):
             high: Maximum values for each dimension.
             device: Torch device to allocate tensors on.
         """
+        super().__init__()
+
+        if low.shape != high.shape:
+            raise ValueError("low and high must have the same shape")
+        if not torch.all(high >= low):
+            raise ValueError("high must be greater than or equal to low")
+
         self.register_buffer("low", low.clone())
         self.register_buffer("high", high.clone())
         self.register_buffer("scale", 1.0 / (high - low + 1e-8))
 
     @fast_compile
-    def normalize(self, x: Tensor):
+    def forward(self, x: Tensor):
         """Normalize observations using min-max scaling."""
         return (x - self.low) * self.scale

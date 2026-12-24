@@ -58,7 +58,7 @@ class DeploymentPolicy(nn.Module):
         super().__init__()
         _require_export_contract(agent)
         self.agent = agent
-        self._use_normalizer = normalizer is not None
+        self.normalizer = (copy.deepcopy(normalizer).cpu() if normalizer is not None else None)
         if normalizer is not None:
             self.register_buffer("norm_mean", normalizer.mean.detach().clone())
             self.register_buffer("norm_var", normalizer.var.detach().clone())
@@ -89,9 +89,9 @@ class DeploymentPolicy(nn.Module):
         self._resolve_branch(logits)
 
     def _normalize(self, obs: Tensor) -> Tensor:
-        if not self._use_normalizer:
+        if self.normalizer is None:
             return obs
-        return (obs - self.norm_mean) / torch.sqrt(self.norm_var + 1e-8)
+        return self.normalizer(obs)
 
     @contextmanager
     def _agent_eval(self) -> Iterator[None]:
@@ -191,7 +191,7 @@ def export_to_onnx(
         # Freeze CPU copies so buffers match example device
         mean = normalizer.mean.detach().cpu().clone()
         var = normalizer.var.detach().cpu().clone()
-        frozen = NormMeanStd(tuple(mean.shape), device=torch.device("cpu"))
+        frozen = NormMeanStd(tuple(mean.shape))
         frozen.mean = mean
         frozen.var = var
         frozen.count = normalizer.count
@@ -221,10 +221,13 @@ def export_to_onnx(
                 )
             export_kwargs["dynamic_shapes"] = {"obs": {0: _ExportDim("batch")}}
         else:
-            export_kwargs["dynamic_axes"] = {
-                "obs": {0: "batch"},
-                "action": {0: "batch"},
-            }
+            export_kwargs["dynamic_axes"] = {"obs": {0: "batch"}, "action": {0: "batch"}}
 
-    torch.onnx.export(policy, (trace_obs,), str(path), **export_kwargs)
+    try:
+        torch.onnx.export(policy, (trace_obs,), str(path), **export_kwargs)
+    except TypeError:
+        export_kwargs.pop("dynamo", None)
+        export_kwargs.pop("dynamic_shapes", None)
+        export_kwargs["dynamic_axes"] = {"obs": {0: "batch"}, "action": {0: "batch"}}
+        torch.onnx.export(policy, (trace_obs,), str(path), **export_kwargs)
     return path

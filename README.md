@@ -1,6 +1,7 @@
 [![PyPI version](https://img.shields.io/pypi/v/zerorl)](https://pypi.org/project/zerorl/)
 [![Python](https://img.shields.io/pypi/pyversions/zerorl)](https://pypi.org/project/zerorl/)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://github.com/zeroLabss/zeroRL/blob/main/LICENSE)
+[![Unit Tests](https://github.com/zeroLabss/zeroRL/actions/workflows/test.yml/badge.svg?branch=main&event=push)](https://github.com/zeroLabss/zeroRL/actions/workflows/test.yml)
 
 <div align="center">
   <h1> zeroRL </h1>
@@ -49,26 +50,9 @@ Optional extras:
 ```bash
 uv pip install "zerorl[logging]"   # wandb + tensorboard
 uv pip install "zerorl[deploy]"    # ONNX export (onnx, onnxscript, onnxruntime)
+uv pip install "zerorl[render]"    # pygame
 uv pip install "zerorl[all]"
 ```
-
-### Export a trained policy to ONNX
-
-After training, export a deterministic policy (argmax / Gaussian mean), optionally with observation normalization baked into the graph:
-
-```python
-from zerorl.deploy import export_to_onnx
-
-# Standalone (immediate mode / custom loops)
-export_to_onnx(agent, ".checkpoints/my_agent.onnx", example_obs=obs, normalizer=normalizer)
-
-# Or via the training orchestrator (opt-in)
-trainer.train(save_model=True, export_onnx=True)  # writes model_path with .onnx suffix
-```
-
-Requires `zerorl[deploy]` (also pins `torch>=2.5` for the dynamo ONNX exporter). The graph inputs `obs` and outputs `action`. Batch size is dynamic by default (`dynamic_batch=True`). Continuous factory agents set `onnx_mean_is_logits=True`. For exotic continuous policies, implement `deterministic_mean(logits)` (preferred) or rely on the legacy-exporter fallback via `Distribution.mean`.
-
-See [examples/onnx_export.py](examples/onnx_export.py) for a full CartPole train → ONNX → onnxruntime round-trip.
 
 ## Choose Your Level of Control
 
@@ -130,8 +114,7 @@ buffer = Buffer(
               "state": obs_shape, "action": act_shape,
               "reward": (), "terminated": (), "truncated": (),
               "entropy": (), "value": (), "return": (),
-              "log_prob": (), "advantage": () 
-          },
+              "log_prob": (), "advantage": (), "final_value": ()},
         device=config.device)
 
 # Define the update weights function
@@ -208,14 +191,18 @@ zeroRL provides a small set of composable components designed to remain explicit
 | Agents | `BaseAgent`, `ActorCriticAgent`, `PolicyAgent` | Define agent architectures in PyTorch |
 | Storage | `Buffer` | Pre-allocated trajectory storage with a customizable schema |
 | Normalization | `NormMeanStd` | Normalize observations using running statistics |
-| Algorithms | `ppo_func`, `gae_compute` | Reusable optimization and return-estimation primitives |
+| Algorithms | `ppo_func`, `gae_compute`, `bc_loss`, `bc_func` | Reusable optimization and return-estimation primitives |
 | Environment | `BaseEnv`, `MujocoEnv`, `vectorize_env` | Gymnasium and custom MuJoCo integration |
 | Pipeline primitives | `processing_state`, `to_env_action`, `parse_dict_to_tensor`, `env_step`, ... | Assemble custom training loops |
+| Hyperparameter sweep | `run_wandb_sweep`, `run_optuna_sweep` | Automate hyperparameter optimization |
+| Demonstration Management | `DemonstrationStore`, `DemonstrationDataset` | Store, organize, and load expert demonstrations for imitation learning workflows |
+| Training checkpoint | `save_train_checkpoint`, `load_train_checkpoint` | Save and restore training states to resume experiments from previous checkpoints |
 | Experiment tools | logging, profiling, debugging | Observe and validate experiments |
 
 | Algorithm | Status |
 | --- | --- |
 | **PPO** | ✅ Implemented & Tested |
+| **BC and Dagger**| ✅ Implemented & Tested |
 | **SAC** | 🚧 Planned / Contributions Welcome |
 
 *See the [roadmap](https://github.com/zeroLabss/zeroRL/issues/43) for planned algorithms and upcoming features. Contributions are welcome.*
@@ -262,13 +249,30 @@ See the examples below for different ways to use zeroRL, from high-level trainin
 | Example | Description |
 | --- | --- |
 | [Bipedal (Gymnasium)](https://github.com/zeroLabss/zeroRL/blob/main/examples/bipedal.py) | Train a custom agent with a custom buffer and PPO update function |
+| [Pusher (Gymnasium)](https://github.com/zeroLabss/zeroRL/blob/main/examples/bc_pusher.py) | Train an expert with PPO, collect demonstrations and train a student using BC and Dagger |
+| [SO-101 (Mujoco)](https://github.com/zeroLabss/zeroRL/blob/main/examples/indabax_so101.py) | Collect demonstrations and train a student using BC |
 | [Hopper (MuJoCo)](https://github.com/zeroLabss/zeroRL/blob/main/examples/hopper_mujoco_immediate.py) | Build a custom MuJoCo environment and training loop |
-| [Hopper (Gymnasium)](https://github.com/zeroLabss/zeroRL/blob/main/examples/hopper_v5_baseline.py) | Train a Hopper agent quickly with `easy_train_ppo` |
 | [Humanoid Standup (Gymnasium)](https://github.com/zeroLabss/zeroRL/blob/main/examples/humanoid_standup.py) | Train a HumanoidStandup agent with `easy_train_ppo` |
 | [Immediate Mode](https://github.com/zeroLabss/zeroRL/blob/main/examples/immediate_mode.py) | Build a fully customized training loop with zeroRL primitives |
 | [REINFORCE](https://github.com/zeroLabss/zeroRL/blob/main/examples/reinforce.py) | Implement REINFORCE and plug it into `BaseTrain` |
 | [Reacher (MuJoCo)](https://github.com/zeroLabss/zeroRL/blob/main/examples/reacher_mujoco.py) | Build a custom Reacher environment and train it with `easy_train_ppo` |
 | [Point Mass (MuJoCo)](https://github.com/zeroLabss/zeroRL/blob/main/examples/point_mass.py) | Build a custom Point Mass environment and train it with `easy_train_ppo` |
+
+## Export a trained policy to ONNX
+
+After training, export a deterministic policy (argmax / Gaussian mean), optionally with observation normalization baked into the graph:
+
+```python
+from zerorl.deploy import export_to_onnx
+
+# Standalone (immediate mode / custom loops)
+export_to_onnx(agent, ".checkpoints/my_agent.onnx", example_obs=obs, normalizer=normalizer)
+
+# Or via the training orchestrator (opt-in)
+trainer.train(save_model=True, export_onnx=True)  # writes model_path with .onnx suffix
+```
+
+Requires `zerorl[deploy]` (also pins `torch>=2.5` for the dynamo ONNX exporter). The graph inputs `obs` and outputs `action`. Batch size is dynamic by default (`dynamic_batch=True`). Continuous factory agents set `onnx_mean_is_logits=True`. For exotic continuous policies, implement `deterministic_mean(logits)` (preferred) or rely on the legacy-exporter fallback via `Distribution.mean`.
 
 ## Contributing
 

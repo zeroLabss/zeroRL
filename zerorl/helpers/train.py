@@ -31,6 +31,7 @@ from zerorl.functions import (
         parse_dict_to_tensor,
         get_last_obs,
         env_step,
+        is_recurrent,
         save_checkpoints,
         try_agent,
         derive_env_seeds,
@@ -89,6 +90,8 @@ class BaseTrain:
             self.env = vectorize_env(self.env, num_envs = self.num_envs, render_mode = render_mode)
         self.state = Tensor()
         self.buffer = buffer
+        self.is_recurrent = is_recurrent(self.agent)
+        self.rnn_state: Tensor | None = None
         self.update_weights = update_weights
         self.algo_config = algo_config
         self.evals = evals
@@ -141,6 +144,11 @@ class BaseTrain:
         else:
             self._hook_env_check_ = lambda data_, step : None
 
+    def _bootstrap_value(self, state: Tensor, rnn_state: Tensor | None) -> Tensor:
+        """V(state), given the recurrent state reached before it (recurrent agents)."""
+        kwargs = {"rnn_state": rnn_state} if self.is_recurrent else {}
+        return self.agent.get_action(state, **kwargs)["value"] #type: ignore[operator]
+
     def rollout_phase(self):
         """Collect experience by running the agent in the environment.
 
@@ -157,17 +165,24 @@ class BaseTrain:
         - last rollout step (done or not): bootstrap with V(next_state).
         - terminated steps: 0 (episode truly ended).
 
+        Recurrent agents: each transition stores the state the agent acted
+        from ("rnn_state"). It is zeroed when an episode ends; a truncated
+        step still bootstraps with the state of the episode being cut.
+
         Uses self.state internally as the starting observation.
         """
         state = self.state
         if self.current_episode_reward is None:
             self.current_episode_reward = torch.zeros(self.num_envs, device = self.device)
+        if self.is_recurrent and self.rnn_state is None:
+            self.rnn_state = self.agent.initial_state(self.num_envs) #type: ignore[operator]
 
         for i in range(self.config.rollout_steps):
             state_processed = processing_state(state, self.normalizer, device = self.device)
-            outputs = env_step(self.env, self.agent, state_processed)
+            outputs = env_step(self.env, self.agent, state_processed, self.rnn_state)
             outputs = parse_dict_to_tensor(outputs, self.device)
             info = outputs.pop("info", {})
+            next_rnn_state = outputs.pop("next_rnn_state", None)
             self._hook_env_check_(outputs, i)
             next_state =  outputs.pop("next_state")
             is_term = outputs["terminated"] > 0
@@ -179,12 +194,15 @@ class BaseTrain:
                 if last_obs  is  not None:
                     with torch.inference_mode():
                         last_obs_processed = processing_state(last_obs, self.normalizer, update=False, device = self.device)
-                        last_value = self.agent.get_action(last_obs_processed)["value"]
+                        last_value = self._bootstrap_value(last_obs_processed, next_rnn_state)
                     final_value = torch.where(is_trunc, last_value, final_value)
+            if self.is_recurrent:
+                outputs["rnn_state"] = self.rnn_state
+                self.rnn_state = next_rnn_state * (~done).unsqueeze(-1)
             if i == self.config.rollout_steps - 1:
                 with torch.inference_mode():
                     state_processed = processing_state(next_state, self.normalizer, update=False, device=self.device)
-                    val = self.agent.get_action(state_processed)["value"]
+                    val = self._bootstrap_value(state_processed, self.rnn_state)
                 final_value = torch.where(done, final_value, val)
             outputs["final_value"] = final_value
             self.buffer.insert(**outputs)
@@ -262,6 +280,7 @@ class BaseTrain:
         reset_seeds = self.seeds if start_step == 0 else [int(s) + start_step for s in self.seeds]
         state, _ = self.env.reset(seed = reset_seeds)
         self.state = torch.as_tensor(state, dtype=torch.float32, device=self.config.device)
+        self.rnn_state = None  # new episodes: start from the zero state
 
         # Last COMPLETED update; unchanged when there is nothing left to run.
         last_step = start_step - 1

@@ -20,6 +20,11 @@ except ImportError:  # pragma: no cover - older torch without export.Dim
 
 
 def _require_export_contract(agent: Any) -> None:
+    if getattr(agent, "is_recurrent", False) is True:
+        raise NotImplementedError(
+            "ONNX export does not support recurrent agents yet: the exported graph "
+            "would drop the recurrent state between calls."
+        )
     missing = [name for name in ("forward", "build_distribution") if not hasattr(agent, name)]
     if missing:
         raise TypeError(

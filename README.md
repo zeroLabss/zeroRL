@@ -88,6 +88,13 @@ trainer = easy_train_ppo(my_env, config, algo_config)
 # Multiple environments
 config.num_envs = 4
 trainer = easy_train_ppo("CartPole-v1", config, algo_config)
+
+# Recurrent agent ("lstm" or "gru") for partially observable environments
+algo_config.sequence_length = 16  # truncated-BPTT length
+trainer = easy_train_ppo("CartPole-v1", config, algo_config, rnn="lstm", rnn_hidden_dim=128)
+
+# Atari: CNN encoder + recurrent layer on single frames (needs zerorl[atari])
+trainer = easy_train_ppo("ALE/AirRaid-v5", config, algo_config, rnn="gru", frame_stack=1)
 ```
 ### Mid-level — customize the experiment
 
@@ -215,6 +222,7 @@ algo = AlgoConfig(
     value_coef=0.5,   
     batch_size=64,    
     epochs=10,       
+    sequence_length=16,  # Truncated-BPTT length (recurrent agents only)
     tau=0.005
 )
 

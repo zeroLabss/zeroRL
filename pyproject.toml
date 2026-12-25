@@ -29,6 +29,7 @@ dependencies = [
 [project.optional-dependencies]
 box2d = ["swig>=4.4.1", "box2d==2.3.10", "pygame-ce>=2.5.8"]
 render = ["pygame-ce>=2.5.8"]
+atari = ["ale-py>=0.11.0", "opencv-python-headless>=4.9.0"]
 logging = ["wandb>=0.28.1", "tensorboard>=2.21.0"]
 benchmarks = ["stable-baselines3>=2.3.0", "matplotlib>=3.8.0", "fonttools==4.67.0", "torchrl>=0.14.1", "tensordict>=0.14.3", "psutil>=5.9.0"]
 deploy = [
@@ -37,7 +38,7 @@ deploy = [
     "onnxscript>=0.1.0",
     "onnxruntime>=1.18.0",
 ]
-all = ["zerorl[logging,box2d,render,benchmarks,deploy]"]
+all = ["zerorl[logging,box2d,render,atari,benchmarks,deploy]"]
 
 
 [tool.ruff]

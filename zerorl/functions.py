@@ -74,6 +74,16 @@ def vectorize_env(env_spec: str | Callable | BaseEnv,
         except ImportError:
             pass
 
+    def _wrap_observation(env):
+        if is_atari:
+            env = AtariPreprocessing(env, **atari_kwargs)
+        # stacking: explicit int = opt-in; None = auto (Atari only) so
+        # non-Atari observation shapes stay untouched by default
+        stack = frame_stack if frame_stack is not None else (4 if is_atari else None)
+        if stack is not None and stack > 0:
+            env = FrameStackObservation(env, stack_size=stack)
+        return env
+
     def make_env_fn() -> Callable:
         def _init():
             if isinstance(env_spec, str):
@@ -90,13 +100,7 @@ def vectorize_env(env_spec: str | Callable | BaseEnv,
             else:
                 env = copy.deepcopy(env_spec)
 
-            if is_atari:
-                env = AtariPreprocessing(env, **atari_kwargs)
-            # stacking: explicit int = opt-in; None = auto (Atari only) so
-            # non-Atari observation shapes stay untouched by default
-            stack = frame_stack if frame_stack is not None else (4 if is_atari else None)
-            if stack is not None and stack > 0:
-                env = FrameStackObservation(env, stack_size=stack)
+            env = _wrap_observation(env)
             for wrapper_cls, wrapper_kwargs in extra_wrappers:
                 env = wrapper_cls(env, **wrapper_kwargs)
             return env
@@ -114,13 +118,24 @@ def vectorize_env(env_spec: str | Callable | BaseEnv,
         "autoreset_mode": autoreset_mode.name,
     }
     venv.effective_config = lambda: dict(effective_config)
+    # Replayed by _resolve_env_spec so eval/GIF envs see the training observations.
+    venv.wrap_observation = _wrap_observation if (is_atari or frame_stack) else None
     return venv
 
 
-def env_step(env: Any, agent: BaseAgent, state: Tensor) -> dict[str, Any]:
-    """Run one agent-environment step: get_action -> env.step -> return transition dict."""
+def is_recurrent(agent: Any) -> bool:
+    """True when the agent carries a recurrent state (see BaseAgent)."""
+    return getattr(agent, "is_recurrent", False) is True
+
+def env_step(env: Any, agent: BaseAgent, state: Tensor, rnn_state: Tensor | None = None) -> dict[str, Any]:
+    """Run one agent-environment step: get_action -> env.step -> return transition dict.
+
+    Recurrent agents need rnn_state; the dict then holds "next_rnn_state", which
+    the caller must zero for the envs whose episode ended.
+    """
+    kwargs = {"rnn_state": rnn_state} if is_recurrent(agent) else {}
     with torch.inference_mode():
-        outputs: dict[str, Tensor] = agent.get_action(state) #type: ignore[operator]
+        outputs: dict[str, Tensor] = agent.get_action(state, **kwargs) #type: ignore[operator]
 
     #action_space = actions_limits(env, agent)
     action = to_env_action(outputs["action"], env)
@@ -136,6 +151,12 @@ def env_step(env: Any, agent: BaseAgent, state: Tensor) -> dict[str, Any]:
     next_state, reward, terminated, truncated, info = env.step(action)
     return {"state": state, "next_state": next_state, "reward": reward, "terminated": terminated, "truncated": truncated, "info": info, **outputs}
 
+def _greedy_action(agent: BaseAgent, logits: Tensor) -> Tensor:
+    dist = agent.build_distribution(logits)  # type: ignore[operator]
+    if isinstance(dist, torch.distributions.Categorical):
+        return torch.argmax(logits, dim=-1)
+    return dist.mean
+
 def deterministic_action(agent: BaseAgent, state: Tensor) -> Tensor:
     """Greedy action for eval/GIF.
 
@@ -145,15 +166,23 @@ def deterministic_action(agent: BaseAgent, state: Tensor) -> Tensor:
     ALWAYS nan, so using .mean on a categorical would feed nan actions to
     gym. Falls back to a sampled ``get_action`` when the agent has no
     ``build_distribution``.
+
+    Recurrent agents are rejected: use deterministic_step, which carries the state.
     """
+    if is_recurrent(agent):
+        raise ValueError("deterministic_action is stateless; use deterministic_step for a recurrent agent")
     if not hasattr(agent, "build_distribution"):
         return agent.get_action(state)["action"]  # type: ignore[operator]
     out = agent.forward(state)  # type: ignore[operator]
     logits = out[0] if isinstance(out, tuple) else out
-    dist = agent.build_distribution(logits)  # type: ignore[operator]
-    if isinstance(dist, torch.distributions.Categorical):
-        return torch.argmax(logits, dim=-1)
-    return dist.mean
+    return _greedy_action(agent, logits)
+
+def deterministic_step(agent: BaseAgent, state: Tensor, rnn_state: Tensor | None = None) -> tuple[Tensor, Tensor | None]:
+    """Greedy action plus the next recurrent state (None for feed-forward agents)."""
+    if not is_recurrent(agent):
+        return deterministic_action(agent, state), None
+    logits, _, next_rnn_state = agent.forward(state, rnn_state)  # type: ignore[operator]
+    return _greedy_action(agent, logits), next_rnn_state
 
 def _resolve_env_spec(env: Any, *, render_mode: str | None = None) -> Any:
     """Resolve a vectorized env into a reusable spec for a fresh single env.
@@ -162,9 +191,20 @@ def _resolve_env_spec(env: Any, *, render_mode: str | None = None) -> Any:
     (render_mode optionally forced), or the unwrapped env class when there is
     no usable id — never a wrapper class, never a deepcopy (unsafe for a
     closed MuJoCo sub-env).
+
+    The Atari preprocessing and frame stacking applied by vectorize_env are
+    replayed on top, so the agent sees the observations it was trained on.
     """
     if not isinstance(env, gym.vector.VectorEnv):
         return env
+    base = _resolve_base_env(env, render_mode)
+    wrap = getattr(env, "wrap_observation", None)
+    if wrap is None:
+        return base
+    return lambda: wrap(base())
+
+def _resolve_base_env(env: Any, render_mode: str | None) -> Any:
+    """Unwrapped part of _resolve_env_spec: registry factory or env class."""
     root = getattr(env.envs[0], "unwrapped", env.envs[0])
     spec = getattr(root, "spec", None)
     if spec is None or spec.id is None:
@@ -195,10 +235,11 @@ def evaluate_policy(env_spec: Any, agent: BaseAgent, seeds: list[int], normalize
         state, _ = env.reset(seed=[seed]) #type: ignore
         total_reward = 0.0
         finished = False
+        rnn_state = agent.initial_state(1) if is_recurrent(agent) else None
         while not finished:
             state_processed = processing_state(state, normalizer, update = update, device=device)
             with torch.inference_mode():
-                action = deterministic_action(agent, state_processed)
+                action, rnn_state = deterministic_step(agent, state_processed, rnn_state)
             action_env = to_env_action(action, env)
             state, reward, terminated, truncated, _ = env.step(action_env) #type: ignore
             total_reward += float(np.asarray(reward).reshape(-1)[0])
@@ -337,13 +378,14 @@ def try_agent(env_eval: Any, agent: BaseAgent, config: TrainConfig, *, normalize
         frames: list[Any] = []
         done_or_trunc = False
         state, _ = env_eval.reset() #type: ignore
+        rnn_state = agent.initial_state(1) if is_recurrent(agent) else None
         start = env_eval.render()
         if start is not None:
             frames.append(start[0])
         while not done_or_trunc:
             state_tensor = processing_state(state, normalizer, update=False, device=agent.device)
             with torch.inference_mode():
-                action = deterministic_action(agent, state_tensor)
+                action, rnn_state = deterministic_step(agent, state_tensor, rnn_state)
             action_input = to_env_action(action, env_eval)
             next_state, _, terminated, truncated, _ = env_eval.step(action_input) #type: ignore
             frame = env_eval.render()

@@ -34,7 +34,14 @@ class BaseAgent(nn.Module):
     Subclasses must implement get_action() (enforced by BaseTrain.__init__),
     forward() (enforced by ppo_func), and build_distribution() (enforced by
     ppo_func). Enforcement is at runtime via assert_agent_contract().
+
+    Recurrent agents set is_recurrent = True and also provide:
+    rnn_state_dim (int), initial_state(batch_size) -> (batch_size, rnn_state_dim),
+    get_action(state, rnn_state=...) returning an extra "next_rnn_state", and
+    forward(state, rnn_state, seq_len) -> (logits, value, next_rnn_state).
     """
+
+    is_recurrent: bool = False
 
     def __init__(self):
         """Initialize the base agent."""

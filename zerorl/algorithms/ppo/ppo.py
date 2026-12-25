@@ -15,7 +15,7 @@ from torch.optim.lr_scheduler import LambdaLR
 from zerorl.buffer import Buffer
 from zerorl.helpers.agent import BaseAgent, eval_action
 from zerorl.config import AlgoConfig
-from zerorl.functions import get_buffer_params_model
+from zerorl.functions import get_buffer_params_model, is_recurrent
 from zerorl.compiler import fast_compile
 from zerorl.errors import assert_agent_contract
 
@@ -65,6 +65,43 @@ def gae_compute(rewards: Tensor, values: Tensor, final_value: Tensor,
     buffer.data["return"][:buffer.size] = returns
 
 
+def build_sequences(episode_end: Tensor, sequence_length: int) -> tuple[Tensor, Tensor]:
+    """Split a rollout into padded sequences for truncated BPTT.
+
+    A sequence covers at most sequence_length consecutive steps of one env and
+    never crosses an episode end, so the recurrent state stored at its first
+    step is the only one needed to replay it.
+
+    Args:
+        episode_end: terminated | truncated flags, shape (T, num_envs).
+        sequence_length: Maximum sequence length L.
+
+    Returns:
+        (index, mask), both (num_sequences, L). index points into the rollout
+        flattened as (T * num_envs); mask is False on padding.
+    """
+    if sequence_length < 1:
+        raise ValueError(f"sequence_length must be >= 1, got {sequence_length}")
+    steps, num_envs = episode_end.shape
+    device = episode_end.device
+    t = torch.arange(steps, device=device).unsqueeze(1).expand(steps, num_envs)
+    episode_start = torch.zeros_like(t)
+    episode_start[1:] = torch.where(episode_end[:-1], t[1:], 0)
+    episode_start = episode_start.cummax(dim=0).values
+    is_start = (t - episode_start) % sequence_length == 0
+    sequence_id = is_start.long().cumsum(dim=0)
+
+    start_t, start_env = is_start.nonzero(as_tuple=True)
+    step_t = start_t.unsqueeze(1) + torch.arange(sequence_length, device=device)
+    env = start_env.unsqueeze(1).expand_as(step_t)
+    inside = step_t < steps
+    same_sequence = sequence_id[step_t.clamp(max=steps - 1), env] == sequence_id[start_t, start_env].unsqueeze(1)
+    mask = inside & same_sequence
+    # Padding repeats the first step; the mask removes it from the loss.
+    index = torch.where(mask, step_t, start_t.unsqueeze(1)) * num_envs + env
+    return index, mask
+
+
 def ppo_loss(agent: BaseAgent, params: dict, buffers: dict,
             hyper_params: AlgoConfig, data: dict, idx: Tensor) -> dict[str, Tensor]:
     """Compute PPO clipped surrogate loss, value loss, and entropy bonus.
@@ -75,12 +112,24 @@ def ppo_loss(agent: BaseAgent, params: dict, buffers: dict,
         buffers: Named buffers dict from get_buffer_params_model().
         hyper_params: Algos Hyper params
         data: Buffer dict
-        idx:index
+        idx: Transition indices of the minibatch. When data holds "seq_index"
+            and "seq_mask" (recurrent agents, see build_sequences), sequence
+            indices instead; padded steps are dropped before the loss.
 
     Returns:
         Dict with keys "loss", "policy_loss", "value_loss", "entropy_loss".
     """
-    states = data["state"][idx]
+    if "seq_index" in data:
+        seq_index = data["seq_index"][idx]
+        mask = data["seq_mask"][idx].reshape(-1)
+        flat_index = seq_index.reshape(-1)
+        logits, new_values, _ = torch.func.functional_call(
+                agent, (params, buffers), (data["state"][flat_index],),
+                {"rnn_state": data["rnn_state"][seq_index[:, 0]], "seq_len": seq_index.shape[1]})
+        logits, new_values, idx = logits[mask], new_values[mask], flat_index[mask]
+    else:
+        logits, new_values = torch.func.functional_call(agent, (params, buffers), (data["state"][idx],))
+
     actions = data["action"][idx]
     old_log_prob = data["log_prob"][idx]
     old_values = data["value"][idx]
@@ -92,7 +141,6 @@ def ppo_loss(agent: BaseAgent, params: dict, buffers: dict,
     clip_eps = hyper_params.clip_eps
     clip_vf = getattr(hyper_params, 'clip_vf', False)
 
-    logits, new_values = torch.func.functional_call(agent, (params, buffers), (states,))
     dist = agent.build_distribution(logits) #type: ignore[operator]
     new_log_probs, dist_entropy = eval_action(dist, actions)
 
@@ -135,6 +183,10 @@ def ppo_func(agent: BaseAgent,
     minibatch SGD epochs with clipped surrogate loss and gradient clipping
     (max-norm 0.5). The learning-rate scheduler is stepped once, at the end.
 
+    Recurrent agents are trained on sequences of algo_config.sequence_length
+    steps (truncated BPTT): a minibatch holds batch_size // sequence_length
+    sequences, replayed from the stored "rnn_state".
+
     Args:
         agent: The policy network (must have forward + build_distribution).
         optimizer: Optimizer for the agent parameters.
@@ -163,10 +215,22 @@ def ppo_func(agent: BaseAgent,
 
     is_debug = getattr(algo_config, "_debug_mode", False)
 
-    dataset_size = flat_data["action"].size(0)
+    recurrent = is_recurrent(agent)
+    if recurrent:
+        rollout = buffer.get_all()
+        episode_end = (rollout["terminated"] > 0) | (rollout["truncated"] > 0)
+        flat_data["seq_index"], flat_data["seq_mask"] = build_sequences(episode_end, algo_config.sequence_length)
+        dataset_size = flat_data["seq_index"].size(0)
+        batch_size = max(algo_config.batch_size // algo_config.sequence_length, 1)
+    else:
+        dataset_size = flat_data["action"].size(0)
+        batch_size = algo_config.batch_size
     final_metrics: dict[str, Tensor] = {}
 
-    @fast_compile(debug=is_debug, mode="reduce-overhead") #type: ignore
+    # Recurrent updates stay eager: the number of valid steps changes with every
+    # minibatch, and torch.compile rejects nn.LSTM / nn.GRU by default
+    # (experimental torch._dynamo.config.allow_rnn).
+    @fast_compile(debug=is_debug or recurrent, mode="reduce-overhead") #type: ignore
     def ppo_backward(agent: BaseAgent, params: dict, buffers: dict,
                      hyper_params: AlgoConfig, data: dict, idx: Tensor) -> dict[str, Tensor]:
         """Compute PPO loss and call backward()."""
@@ -186,9 +250,9 @@ def ppo_func(agent: BaseAgent,
             # Drop the last incomplete minibatch: a smaller batch triggers a
             # torch.compile recompilation (one minibatch of the whole set is kept
             # when dataset_size < batch_size).
-            last_start = max(dataset_size - algo_config.batch_size, 0)
-            for start in range(0, last_start + 1, algo_config.batch_size):
-                end = start + algo_config.batch_size
+            last_start = max(dataset_size - batch_size, 0)
+            for start in range(0, last_start + 1, batch_size):
+                end = start + batch_size
                 idx = shuffle_index[start:end]
                 optimizer.zero_grad(set_to_none=True)
                 torch.compiler.cudagraph_mark_step_begin()

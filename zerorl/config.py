@@ -81,6 +81,7 @@ class AlgoConfig:
         epochs: PPO epochs per update.
         max_grad_norm: Maximum global gradient norm (PPO update).
         clip_vf: Whether to clip the value loss like the policy ratio.
+        sequence_length: Truncated-BPTT length for recurrent agents (ignored otherwise).
         tau: Soft update coefficient (off-policy).
     """
 
@@ -96,6 +97,7 @@ class AlgoConfig:
     epochs: int = 10
     max_grad_norm: float = 0.5
     clip_vf: bool = False
+    sequence_length: int = 16
 
     # For off-policy
     tau: float = 0.005

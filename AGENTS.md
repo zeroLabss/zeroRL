@@ -65,6 +65,16 @@ use_wandb=, use_tb=)` is keyword-only.
 - PPO: `ppo_func` with injectable `ppo_loss_func`; `fast_compile` in `zerorl.compiler`
   (no-op without C++ compiler or without Triton on CUDA). `easy_train_ppo(env_spec,
 config, algo_config, *, seed=22, ...)` — env first. Import from full module paths.
+- Recurrent PPO: `ActorCriticAgent(..., rnn="lstm"|"gru")` or `easy_train_ppo(..., rnn=)`.
+  A recurrent agent sets `is_recurrent = True` and provides `rnn_state_dim` and
+  `initial_state(batch)`; its state is ONE flat tensor per env (LSTM = [h, c]).
+  The buffer stores `rnn_state` = the state BEFORE each step, zeroed after an
+  episode end; a truncated step bootstraps with the state of the episode being cut.
+  `ppo_func` trains on `build_sequences` output (never crosses an episode end,
+  padding masked out of the loss); `batch_size // sequence_length` sequences per
+  minibatch. Greedy eval must use `deterministic_step`, not `deterministic_action`.
+- Eval/GIF envs replay the Atari preprocessing and frame stacking of
+  `vectorize_env` through `venv.wrap_observation` (`extra_wrappers` are NOT replayed).
 
 ## Trust hierarchy
 

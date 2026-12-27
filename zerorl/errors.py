@@ -1,6 +1,8 @@
 """Custom exceptions for the zerorl project."""
 
 from zerorl.helpers.agent import BaseAgent
+from zerorl.demonstration import DemonstrationStore
+from zerorl.processing import NormMeanStd
 
 
 def assert_agent_contract(agent: BaseAgent, attr_search: dict[str, str]):
@@ -13,6 +15,23 @@ def assert_agent_contract(agent: BaseAgent, attr_search: dict[str, str]):
     for attr, message in attr_search.items():
         if not hasattr(agent, attr):
             raise NotImplementedError(message)
+
+
+def _check_store_scale(store: DemonstrationStore, normalizer: NormMeanStd | None) -> None:
+    """Refuse to mix normalized and raw observations in one store.
+
+    A mismatch is a silent-wrong-answer bug: BC would fit to a different input
+    scale than the one the demonstrator acted on and still report a plausible
+    loss, so fail loudly instead.
+    """
+    uses_norm = normalizer is not None
+    stored = store.normalize          # locked manifest read
+    if bool(stored) != uses_norm:
+        raise ValueError(
+            f"store {store.root} declares normalize="
+            f"{stored} but this call passed "
+            f"normalizer={'set' if uses_norm else 'None'}; mixing scales in "
+            "one store would make BC train on inputs the expert never saw.")
 
 
 class EmptyBufferError(Exception):

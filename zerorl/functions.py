@@ -9,6 +9,7 @@ import os
 import sys
 import copy
 import random
+import math
 import gymnasium as gym
 import torch
 import numpy as np
@@ -23,8 +24,6 @@ from zerorl.helpers.agent import BaseAgent
 from zerorl.helpers.env import BaseEnv
 from zerorl.processing import NormMeanStd
 from zerorl.config import TrainConfig
-from zerorl.demonstration import (STEP, TERMINATED, TRUNCATED,
-                                DemonstrationStore)
 
 
 ATARI_PREPROCESS: dict[str, Any] = dict(
@@ -35,6 +34,7 @@ ATARI_PREPROCESS: dict[str, Any] = dict(
     grayscale_obs = True,
     grayscale_newaxis = False,
     scale_obs = False)
+
 
 def vectorize_env(env_spec: str | Callable | BaseEnv,
                   *,
@@ -74,7 +74,7 @@ def vectorize_env(env_spec: str | Callable | BaseEnv,
         except ImportError:
             pass
 
-    def make_env_fn() -> Callable:
+    def _make_env_fn() -> Callable:
         def _init():
             if isinstance(env_spec, str):
                 if env_spec.startswith("ALE/"):
@@ -90,8 +90,7 @@ def vectorize_env(env_spec: str | Callable | BaseEnv,
             else:
                 env = copy.deepcopy(env_spec)
 
-            if is_atari:
-                env = AtariPreprocessing(env, **atari_kwargs)
+            if is_atari: env = AtariPreprocessing(env, **atari_kwargs)
             # stacking: explicit int = opt-in; None = auto (Atari only) so
             # non-Atari observation shapes stay untouched by default
             stack = frame_stack if frame_stack is not None else (4 if is_atari else None)
@@ -102,7 +101,7 @@ def vectorize_env(env_spec: str | Callable | BaseEnv,
             return env
         return _init
 
-    venv = gym.vector.SyncVectorEnv([make_env_fn() for _ in range(num_envs)], autoreset_mode=autoreset_mode)
+    venv = gym.vector.SyncVectorEnv([_make_env_fn() for _ in range(num_envs)], autoreset_mode=autoreset_mode)
     effective_config = {
         "env_spec": str(env_spec),
         "num_envs": num_envs,
@@ -328,9 +327,7 @@ def try_agent(env_eval: Any, agent: BaseAgent, config: TrainConfig, *, normalize
             return e
         return _init
 
-    env_eval = gym.vector.SyncVectorEnv(
-        [make_env_fn()], autoreset_mode=AutoresetMode.DISABLED
-    )
+    env_eval = gym.vector.SyncVectorEnv([make_env_fn()], autoreset_mode=AutoresetMode.DISABLED)
     was_training = agent.training
     agent.eval()
     for i in range(iterations):
@@ -338,8 +335,7 @@ def try_agent(env_eval: Any, agent: BaseAgent, config: TrainConfig, *, normalize
         done_or_trunc = False
         state, _ = env_eval.reset() #type: ignore
         start = env_eval.render()
-        if start is not None:
-            frames.append(start[0])
+        if start is not None: frames.append(start[0])
         while not done_or_trunc:
             state_tensor = processing_state(state, normalizer, update=False, device=config.device)
             with torch.inference_mode():
@@ -347,8 +343,7 @@ def try_agent(env_eval: Any, agent: BaseAgent, config: TrainConfig, *, normalize
             action_input = to_env_action(action, env_eval)
             next_state, _, terminated, truncated, _ = env_eval.step(action_input) #type: ignore
             frame = env_eval.render()
-            if frame is not None:
-                frames.append(frame[0])
+            if frame is not None: frames.append(frame[0])
             done_or_trunc = bool(np.any(terminated) or np.any(truncated))
             state = next_state
 
@@ -364,23 +359,7 @@ def try_agent(env_eval: Any, agent: BaseAgent, config: TrainConfig, *, normalize
     if was_training: agent.train()
     sys.stderr.write(f"gif is saved in {output_path}")
 
-def _check_store_scale(store: DemonstrationStore, normalizer: NormMeanStd | None) -> None:
-    """Refuse to mix normalized and raw observations in one store.
-
-    A mismatch is a silent-wrong-answer bug: BC would fit to a different input
-    scale than the one the demonstrator acted on and still report a plausible
-    loss, so fail loudly instead.
-    """
-    uses_norm = normalizer is not None
-    stored = store.normalize          # locked manifest read
-    if bool(stored) != uses_norm:
-        raise ValueError(
-            f"store {store.root} declares normalize="
-            f"{stored} but this call passed "
-            f"normalizer={'set' if uses_norm else 'None'}; mixing scales in "
-            "one store would make BC train on inputs the expert never saw.")
-
-def _make_env_fn(env: Any) -> Callable[[], Any]:
+def make_env_fn(env: Any) -> Callable[[], Any]:
     """Zero-arg factory for SyncVectorEnv from a str / class / callable / instance."""
     def _init() -> Any:
         if isinstance(env, str):
@@ -392,122 +371,22 @@ def _make_env_fn(env: Any) -> Callable[[], Any]:
         return copy.deepcopy(env)
     return _init
 
-def _collect(env: Any, store: DemonstrationStore, *, agents: tuple[BaseAgent, ...],
-             execute: Callable[[Tensor], Tensor],
-             label: Callable[[Tensor], Tensor] | None,
-             device: torch.device, normalizer: NormMeanStd | None,
-             seed: int | None, episodes: int, max_steps: int,
-             metadata_for: Callable[[int], dict[str, Any]]) -> None:
-    """Shared rollout behind collect_expert_demos and collect_dagger_round.
+def add_action_noise(action: Tensor, action_space: gym.Space, *,
+                     sigma: float, generator: torch.Generator) -> Tensor:
+    if sigma == 0.0: return action
+    if not isinstance(action_space, gym.spaces.Box):
+        raise TypeError("Action noise is only supported for continuous Box spaces.")
+    if not action.is_floating_point():
+        raise TypeError("Continuous actions must use a floating-point dtype.")
+    if not math.isfinite(sigma) or sigma < 0.0:
+        raise ValueError("sigma must be finite and non-negative.")
+    noise = torch.randn(action.shape, device=action.device, dtype=action.dtype, generator=generator)
+    noisy_action = action + sigma * noise
+    low = torch.as_tensor(action_space.low, device=action.device, dtype=action.dtype)
+    high = torch.as_tensor(action_space.high, device=action.device, dtype=action.dtype)
+    return torch.clamp(noisy_action, min=low, max=high)
 
-    ``execute(state)`` decides the action sent to the env; ``label(state)``
-    decides the action STORED next to that state. ``label=None`` stores what
-    was executed (plain expert demos) — DAgger passes the expert's labeller
-    while the learner executes, which is the entire difference between the
-    two collectors.
 
-    ``metadata_for(ep)`` builds the per-episode manifest entry. ``agents`` are
-    switched to eval for the rollout and restored to their prior mode after.
-
-    Observations are stored UNBATCHED (the leading SyncVectorEnv dim is
-    stripped) because DemonstrationStore.add_episode requires (T, obs_dim);
-    processing_state() re-adds the batch dim for the agent. The stored
-    observation is the PROCESSED one, so BC trains on the rollout-time input
-    scale; ``update=False`` keeps collection from mutating the normalizer's
-    running stats (the rollout loop updates them itself).
-    """
-    _check_store_scale(store, normalizer)
-    dtype = store.state_spec.dtype
-    modes = [a.training for a in agents]
-    if max_steps <= 0:
-        raise ValueError("max_steps must be greater than 0")
-    if episodes <= 0:
-        raise ValueError("episodes must be greater than 0")
-    for a in agents:
-        a.eval()
-    e: Any = None
-    try:
-        e = gym.vector.SyncVectorEnv([_make_env_fn(env)], autoreset_mode=AutoresetMode.DISABLED)
-        for ep in range(episodes):
-            s, _ = e.reset(seed=None if seed is None else seed + ep)  # type:ignore
-            states, labels, done_types = [], [], []
-            for _ in range(max_steps):
-                obs_raw = torch.as_tensor(s, dtype=dtype).clone()
-                proc = processing_state(obs_raw, normalizer, update=False, device=device)
-                with torch.inference_mode():
-                    a_exec = execute(proc)
-                    a_store = a_exec if label is None else label(proc)
-                states.append(proc.squeeze(0))
-                labels.append(a_store.detach().clone().reshape(store.action_spec.shape))
-                s, _, terminated, truncated, _ = e.step(to_env_action(a_exec, e))
-                done_types.append(TRUNCATED if truncated else TERMINATED
-                                  if terminated else STEP)
-                if terminated or truncated:
-                    break
-            # max_steps exhausted with no terminal flag from the env: record the
-            # cutoff as TRUNCATED instead of leaving it "still running", so a
-            # step-limit end stays distinguishable from real termination.
-            if done_types and done_types[-1] == STEP:
-                done_types[-1] = TRUNCATED
-            store.add_episode(torch.stack(states), torch.stack(labels),
-                              torch.tensor(done_types, dtype=torch.uint8),
-                              metadata=metadata_for(ep))
-    finally:
-        if e is not None: e.close()
-        # Restore EACH module from its own prior state: conditioning on a
-        # conjunction left one module in eval mode whenever the other was.
-        for a, was in zip(agents, modes):
-            if was: a.train()
-
-def collect_expert_demos(env: Any, agent: BaseAgent, store: DemonstrationStore, *,
-                         device: torch.device = torch.device("cpu"),
-                         source: str, seed: int | None = None,
-                         episodes: int = 3, max_steps: int = 10_000,
-                         normalizer: NormMeanStd | None = None) -> None:
-    """Roll out ``agent`` and append each episode to ``store``.
-
-    Observations are stored UNBATCHED (the leading SyncVectorEnv dim is
-    stripped) because DemonstrationStore.add_episode requires (T, obs_dim);
-    processing_state() re-adds the batch dim for the agent.
-
-    The stored observation is the PROCESSED one — exactly what ``agent`` was
-    given — so BC trains on the rollout-time input scale. ``update=False``
-    keeps collection from mutating the normalizer's running stats (the rollout
-    loop updates them itself).
-    """
-    _collect(env, store, agents=(agent,),
-             execute=lambda s: deterministic_action(agent, s),
-             label=None, device=device, normalizer=normalizer, seed=seed,
-             episodes=episodes, max_steps=max_steps,
-             metadata_for=lambda ep: {"source": source,
-                                      "seed": None if seed is None else seed + ep,
-                                      "executed_by": "expert"})
-
-def collect_dagger_round(env: Any, learner: BaseAgent, expert: BaseAgent,
-                         store: DemonstrationStore, *, device: torch.device,
-                         dagger_round: int, seed: int | None = None,
-                         episodes: int = 10, max_steps: int = 100,
-                         normalizer: NormMeanStd | None = None) -> None:
-    """One DAgger round: the LEARNER acts, the EXPERT labels the same states.
-
-    ``proc`` is the observation the learner is about to act on, so the expert's
-    action recorded next to it is the correct DAgger label for that state.
-    Episodes land in ``store`` with ``source="dagger"`` and this round's
-    ``dagger_round``: ``list_episodes(dagger_round=k)`` selects one round,
-    ``list_episodes()`` the whole aggregate dataset.
-
-    Like collect_expert_demos, observations are stored UNBATCHED and PROCESSED
-    (the scale the learner actually sees); ``normalizer`` must agree with the
-    store's declared ``normalize`` flag.
-    """
-    _collect(env, store, agents=(learner, expert),
-             execute=lambda s: deterministic_action(learner, s),
-             label=lambda s: deterministic_action(expert, s),
-             device=device, normalizer=normalizer, seed=seed,
-             episodes=episodes, max_steps=max_steps,
-             metadata_for=lambda ep: {"source": "dagger", "dagger_round": dagger_round,
-                                      "seed": None if seed is None else seed + ep,
-                                      "executed_by": "learner"})
 
 def get_obs_act(env: SyncVectorEnv) -> Any:
     """Extract observation and action spaces from a vectorized environment.
@@ -551,8 +430,7 @@ def actions_limits(env: SyncVectorEnv, agent: BaseAgent) -> tuple[Any, Any] | No
     Discrete spaces need no clipping, so None is returned for them.
     """
     act_space = getattr(env, "single_action_space", env.action_space)
-    if isinstance(act_space, spaces.Box):
-        return (act_space.low, act_space.high)
+    if isinstance(act_space, spaces.Box): return (act_space.low, act_space.high)
     return None
 
 def get_buffer_params_model(model: BaseAgent) -> tuple[dict[str, Parameter], dict[str, Tensor]]:

@@ -112,7 +112,7 @@ class BaseTrain:
         self.seeds = derive_env_seeds(22, self.num_envs) if seeds is None else seeds
         self.eval_seeds = derive_env_seeds(42, self.num_envs) if eval_seeds is None else eval_seeds
         self.require_buffer_size = require_buffer_size
-        self.normalizer = NormMeanStd(self.obs_shape) if self.config.normalize else None
+        self.normalizer = NormMeanStd(self.obs_shape).to(config.device) if self.config.normalize else None
         self.current_episode_reward: Tensor | None = None
         self.episode_rewards: list[float] = []
         self.env_device = getattr(self.env, "device", "cpu")
@@ -202,8 +202,7 @@ class BaseTrain:
                 f"\n\033[94m[Profile] Step {step} | FPS: {metrics.fps:.0f} | "
                 f"Rollout: {metrics.rollout_ms:.1f}ms | Update: {metrics.update_ms:1f}ms |"
                 f"VRAM: {metrics.vram_allocated_gb:.2f}GB (Peak: {metrics.vram_peak_gb:.2f}GB) | "
-                f"RAM: {metrics.ram_mb:.0f}MB\033[0m\n"
-                )
+                f"RAM: {metrics.ram_mb:.0f}MB\033[0m\n")
 
     def _should_evals(self, step: int) -> bool:
         if self.evals <= 0:

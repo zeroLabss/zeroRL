@@ -154,6 +154,21 @@ def deterministic_action(agent: BaseAgent, state: Tensor) -> Tensor:
         return torch.argmax(logits, dim=-1)
     return dist.mean
 
+def add_action_noise(action: Tensor, action_space: gym.Space, *,
+                     sigma: float, generator: torch.Generator) -> Tensor:
+    if sigma == 0.0: return action
+    if not isinstance(action_space, gym.spaces.Box):
+        raise TypeError("Action noise is only supported for continuous Box spaces.")
+    if not action.is_floating_point():
+        raise TypeError("Continuous actions must use a floating-point dtype.")
+    if not math.isfinite(sigma) or sigma < 0.0:
+        raise ValueError("sigma must be finite and non-negative.")
+    noise = torch.randn(action.shape, device=action.device, dtype=action.dtype, generator=generator)
+    noisy_action = action + sigma * noise
+    low = torch.as_tensor(action_space.low, device=action.device, dtype=action.dtype)
+    high = torch.as_tensor(action_space.high, device=action.device, dtype=action.dtype)
+    return torch.clamp(noisy_action, min=low, max=high)
+
 def _resolve_env_spec(env: Any, *, render_mode: str | None = None) -> Any:
     """Resolve a vectorized env into a reusable spec for a fresh single env.
 
@@ -370,22 +385,6 @@ def make_env_fn(env: Any) -> Callable[[], Any]:
             return env()
         return copy.deepcopy(env)
     return _init
-
-def add_action_noise(action: Tensor, action_space: gym.Space, *,
-                     sigma: float, generator: torch.Generator) -> Tensor:
-    if sigma == 0.0: return action
-    if not isinstance(action_space, gym.spaces.Box):
-        raise TypeError("Action noise is only supported for continuous Box spaces.")
-    if not action.is_floating_point():
-        raise TypeError("Continuous actions must use a floating-point dtype.")
-    if not math.isfinite(sigma) or sigma < 0.0:
-        raise ValueError("sigma must be finite and non-negative.")
-    noise = torch.randn(action.shape, device=action.device, dtype=action.dtype, generator=generator)
-    noisy_action = action + sigma * noise
-    low = torch.as_tensor(action_space.low, device=action.device, dtype=action.dtype)
-    high = torch.as_tensor(action_space.high, device=action.device, dtype=action.dtype)
-    return torch.clamp(noisy_action, min=low, max=high)
-
 
 
 def get_obs_act(env: SyncVectorEnv) -> Any:

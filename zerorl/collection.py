@@ -157,7 +157,6 @@ def collect_dagger_round(env: Any, learner: BaseAgent, expert: BaseAgent,
                          action_noise: float = 0.0, seed: int | None = None,
                          episodes: int = 10, max_steps: int = 100,
                          normalizer: NormMeanStd | None = None,
-                         idempotency_for: Callable[[int], str] | None = None
                          ) -> DaggerRoundStats:
     """One DAgger round: the LEARNER acts, the EXPERT labels the same states.
 
@@ -215,11 +214,9 @@ def collect_dagger_round(env: Any, learner: BaseAgent, expert: BaseAgent,
         else:
             executed_action = deterministic_action(learner, state)
 
-        if action_noise > 0.0: executed_action = add_action_noise(executed_action,
-                                                                  action_space,
-                                                                  sigma = action_noise,
-                                                                  generator = mix_rng)
-        return executed_action, expert_action
+        if action_noise > 0.0 and action_space is not None:
+            executed_action = add_action_noise(executed_action,action_space, sigma = action_noise, generator = mix_rng)
+        return (executed_action, expert_action)
 
     stats = _collect(env, store, agents = (learner, expert),
                      action_func = _action_fn, device = device,

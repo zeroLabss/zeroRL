@@ -1,4 +1,5 @@
 import math
+from bisect import bisect_right
 from collections.abc import Callable, Sequence
 from numbers import  Integral, Real
 from typing import Literal, TypeAlias
@@ -30,7 +31,7 @@ def _as_index(name: str, value: int) -> int:
 
 def _validate_extrapolate(extrapolate: bool):
     if not isinstance(extrapolate, bool):
-        raise TypeError("extrapolate must be a bool")
+        raise TypeError("Extrapolate must be a bool")
 
 def _progress(value: float) -> float:
     """Validate normalized progress."""
@@ -74,3 +75,74 @@ def make_schedule(spec: ScheduleSpec, *, start: float = 1.0,
 
     if extrapolate: return lambda t: raw(_progress(t))
     return lambda t: raw(min(1.0, max(0.0, _progress(t))))
+
+def piecewise(stops: Sequence[tuple[float, Schedule]], *, extrapolate: bool = False) -> Schedule:
+    """Compose schedules over consecutive normalized-progress intervals.
+
+        Each segment is selected by its end-progress boundary. Its global
+        progress is then rescaled to [0, 1] before evaluating the segment
+        schedule. Boundaries belong to the segment on their right, while
+        the final boundary belongs to the last segment.
+
+        By default, progress is clamped to [0, 1]. Set extrapolate=True
+        to pass out-of-range progress to the first or last segment.
+    """
+    _validate_extrapolate(extrapolate)
+    if not stops: 
+        raise ValueError("Piecewise requires at least one segment")
+    segments: list[Schedule]  = []
+    ends: list[float] = []
+    previous = 0.0
+    for index, (stop, segment) in enumerate(stops):
+        stop = _as_finite_float(f"stops[{index}].stop", stop)
+        if not callable(segment):
+            raise TypeError(f"stops[{index}].schedule must be callable")
+        if not previous < stop <= 1.0:
+            raise ValueError(f"Piecewise stops must be strictly increasing in (0, 1] got {stop}")
+        ends.append(stop)
+        segments.append(segment)
+        previous = stop
+
+    if ends[-1] != 1.0:
+        raise ValueError(f"Last stop must be exactly 1.0, got {ends[-1]}")
+
+    boundaries = tuple(ends)
+    schedules = tuple(segments)
+    starts = (0.0, *boundaries[:-1])
+    widths = tuple(stop - start for start, stop in zip(starts, boundaries))
+
+    def schedule(t: float) -> float:
+        t = _progress(t)
+        if not extrapolate: t = min(1.0, max(0.0, t))
+        index = min(bisect_right(boundaries, t), len(schedules) -1)
+        local_progress = ((t - starts[index]) / widths[index])
+        return schedules[index](local_progress)
+    return schedule
+
+def at_step(schedule: Schedule, step: int, total_steps: int) -> float:
+    step = _as_index("step", step)
+    total_steps = _as_index("total_steps", total_steps)
+    if total_steps < 1:
+        raise ValueError(f"total_steps must be >= 1, got {total_steps}")
+    if step < 0:
+        raise ValueError(f"step must be >= 0, got {step}")
+    if total_steps == 1:
+        if step !=0:
+            raise ValueError("step must be 0 when total_steps is 1")
+        progress = 0.0
+    else:
+        progress = step / (total_steps - 1)
+    return schedule(progress)
+
+def at_round(schedule: Schedule, round_idx: int, total_rounds: int) -> float:
+    round_idx = _as_index("round_idx", round_idx)
+    total_rounds = _as_index("total_rounds", total_rounds)
+    if total_rounds < 1:
+        raise ValueError(f"total_rounds must be >= 1, got {total_rounds}")
+    if not 1 <= round_idx <= total_rounds:
+        raise ValueError(f"round_idx must be in [1, {total_rounds}], got {round_idx}")
+    if total_rounds == 1:
+        progress = 0.0
+    else:
+        progress = (round_idx - 1) / (total_rounds - 1)
+    return schedule(progress)

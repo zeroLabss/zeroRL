@@ -6,6 +6,7 @@ and repeat.
 """
 
 import sys
+import math
 import contextlib
 import numpy as np
 import torch
@@ -14,9 +15,9 @@ from dataclasses import asdict
 from pathlib import Path
 from tqdm import tqdm
 from typing import Callable, Any
+from collection.abc import Mapping
 from torch import Tensor
 from torch import optim
-from torch.optim.lr_scheduler import LambdaLR
 from zerorl.helpers.agent import BaseAgent
 from zerorl.buffer import Buffer
 from zerorl.config import TrainConfig, AlgoConfig
@@ -25,6 +26,7 @@ from zerorl.processing import NormMeanStd
 from zerorl.errors import EmptyBufferError, assert_agent_contract
 from zerorl.logger import PhaseProfiler, PhaseMetrics, create_logger
 from zerorl.checkpoint import load_train_checkpoint, save_train_checkpoint
+from zerorl.schedule import Schedule, make_schedule
 from zerorl.functions import (
         vectorize_env,
         processing_state,
@@ -57,7 +59,8 @@ class BaseTrain:
                  seeds: list[int] | None = None,
                  eval_seeds: list[int] | None = None,
                  optimizer: optim.Optimizer | None = None,
-                 schedule_func: Callable[[int], float] | None = None,
+                 lr_schedule: Schedule | None = None,
+                 schedules: Mapping[str, Schedule] | None = None,
                  render_mode: str | None = None,
                  require_buffer_size: int = 10):
         """Initialize the training loop.
@@ -107,8 +110,15 @@ class BaseTrain:
         if self.obs_shape is None:
             raise ValueError("NormMeanStd requires environment with a defined observation shape")
 
-        if schedule_func is None: schedule_func = lambda current_step: 1.0 - (current_step / self.config.num_update)
-        self.scheduler = LambdaLR(self.optimizer, schedule_func)
+        self._base_lr = tuple(float(group["lr"]) for group in self.optimizer.param_groups)
+        self.lr_schedule = make_schedule("linear") if lr_schedule is None else lr_schedule
+        self.schedules = dict(schedules or {})
+        for name, schedule in self.schedules.items():
+            if not name:
+                raise ValueError("Scheule  names cannot be empty")
+            if not callable(schedule):
+                raise TypeError(f"Schedule '{name}' must be a function")
+
         self.seeds = derive_env_seeds(22, self.num_envs) if seeds is None else seeds
         self.eval_seeds = derive_env_seeds(42, self.num_envs) if eval_seeds is None else eval_seeds
         self.require_buffer_size = require_buffer_size
@@ -210,6 +220,21 @@ class BaseTrain:
         # On évalue tous les 'evals' steps, et obligatoirement au tout dernier step
         return step % self.evals == 0 or step == self.config.num_update - 1
 
+    def _apply_schedules(self, update_idx:int) -> dict[str, float]:
+        progress = update_idx / self.config.num_update
+        lr_mult = float(self.lr_schedule(progress))
+        if not math.isfinite(lr_mult) or lr_mult < 0.0:
+            raise ValueError(f"Invalid learning-rate multiplier: {lr_mult}")
+        for group, base_lr in zip(self.optimizer.param_groups, self._base_lr, strict = True):
+            group['lr'] = base_lr * lr_mult
+        values = {}
+        for name, schedule in self.schedules.items():
+            value = float(schedule(progress))
+            if not math.isfinite(value):
+                raise ValueError(f"Schedule '{name}' returned a non-finite value: {value}")
+            values[name] = value
+        return values
+
     def train(
         self,
         *,
@@ -241,7 +266,7 @@ class BaseTrain:
         resume_file_path = f"{self.config.model_save_path}/{resume_file}.pt" if resume_file is not None else ""
         if resume_file is not None and Path(resume_file_path).exists():
             resume_bundle = load_train_checkpoint(resume_file_path, agent = self.agent, optimizer = self.optimizer,
-                                                  scheduler = self.scheduler, normalizer = self.normalizer)
+                                                  scheduler = self.lr_schedule, normalizer = self.normalizer)
             # bundle["step"] is the last COMPLETED update: resume at the NEXT one,
             # otherwise range(start_step, ...) re-runs the saved update.
             start_step = resume_bundle["step"] + 1
@@ -270,11 +295,12 @@ class BaseTrain:
                 self.algo_config._debug_mode = True #type: ignore
                 weights_before = {k: v.clone() for k, v in self.agent.state_dict().items()}
 
+            schedule_values = self._apply_schedules(step)
             with profiler.track("update") if is_profile else contextlib.nullcontext():
                 losses = self.update_weights(
                                 agent = self.agent,
                                 buffer = self.buffer,
-                                scheduler = self.scheduler,
+                                scheduler = schedule_values,
                                 optimizer = self.optimizer,
                                 algo_config = self.algo_config)
 
@@ -284,8 +310,7 @@ class BaseTrain:
                 if not changed:
                     sys.stderr.write(
                             "\n\033[93m [DEBUG ALERT] Model weights did not change after update_weights()!\n"
-                            "Did you forget to call `optimizer.step()` in your update function ?\033[0m\n"
-                            )
+                            "Did you forget to call `optimizer.step()` in your update function ?\033[0m\n")
 
             if is_profile:
                 profile_data = profiler.end_phase()
@@ -301,7 +326,8 @@ class BaseTrain:
                        "train/learning_rate": self.optimizer.param_groups[0]['lr']}
 
             if self._should_evals(step):
-                evaluation = evaluate_policy(self.env, self.agent, self.eval_seeds, self.normalizer, False, self.device)
+                evaluation = evaluate_policy(self.env, self.agent, self.eval_seeds,
+                                             self.normalizer, False, self.device)
                 metrics["evals/mean_return"] = evaluation["mean"]
                 metrics["evals/std_return"] = evaluation["std"]
             if use_wandb and is_profile:
@@ -313,16 +339,9 @@ class BaseTrain:
                 rollout_state = {"current_episode_reward": self.current_episode_reward,
                                  "episode_rewards": self.episode_rewards}
                 save_train_checkpoint(resume_file_path, agent=self.agent, optimizer=self.optimizer,
-                                      scheduler=self.scheduler, step=step, normalizer=self.normalizer,
-                                      rollout_state=rollout_state, seed_base=self.seeds, logger=log)
+                                      step=step, normalizer=self.normalizer, rollout_state=rollout_state,
+                                      seed_base=self.seeds, logger=log)
 
-        last_step = start_step - 1
-        if resume_file is not None:
-            rollout_state = {"current_episode_reward": self.current_episode_reward,
-                             "episode_rewards": self.episode_rewards}
-            save_train_checkpoint(resume_file_path, agent=self.agent, optimizer=self.optimizer,
-                                  scheduler=self.scheduler, step=last_step, normalizer=self.normalizer,
-                                  rollout_state=rollout_state, seed_base=self.seeds, logger=log)
         self.env.close()
         log.close()
         if save_model: self.save()

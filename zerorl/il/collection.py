@@ -156,7 +156,7 @@ def collect_dagger_round(env: Any, learner: BaseAgent, expert: BaseAgent,
                          dagger_round: int, beta: float = 0.0,
                          action_noise: float = 0.0, seed: int | None = None,
                          episodes: int = 10, max_steps: int = 100,
-                         normalizer: NormMeanStd | None = None,
+                         normalizer: NormMeanStd | None = None
                          ) -> DaggerRoundStats:
     """One DAgger round: the LEARNER acts, the EXPERT labels the same states.
 
@@ -171,7 +171,7 @@ def collect_dagger_round(env: Any, learner: BaseAgent, expert: BaseAgent,
     store's declared ``normalize`` flag.
     """
 
-    if math.isfinite(beta) or not 0.0 <= beta <= 1.0:
+    if not math.isfinite(beta) or not 0.0 <= beta <= 1.0:
         raise ValueError("beta must be between 0.0 and 1.0")
 
     if not math.isfinite(action_noise) or action_noise < 0.0:
@@ -183,27 +183,29 @@ def collect_dagger_round(env: Any, learner: BaseAgent, expert: BaseAgent,
     if action_noise > 0.0 and store.action_spec.kind != "continuous":
         raise ValueError("action_noise is only supported for continuous actions")
 
-    def _make_dagger_generator(seed: int|None, dagger_round: int, device: torch.device) -> tuple[torch.Generator, int]:
-        generator = torch.Generator(device=device)
-        if seed is None:
-            mix_seed = generator.seed()
-        else:
-            mix_seed = (int(seed) * 1_000_003 + dagger_round) % (2**63 - 1)
-            generator.manual_seed(mix_seed)
-        return generator, mix_seed
+    def _make_dagger_generator(seed: int|None, dagger_round: int, device: torch.device) -> tuple[torch.Generator, torch.Generator]:
+        max_seed = 2**63 - 1
+        mix_rng = torch.Generator(device="cpu")
 
-    mix_rng, mix_seed = _make_dagger_generator(seed, dagger_round, device)
+        if seed is None:
+            mix_seed = mix_rng.seed()
+        else:
+            mix_seed = (int(seed) * 1_000_003 + dagger_round) % max_seed
+            mix_rng.manual_seed(mix_seed)
+
+        noise_seed = (mix_seed + 97_400) % max_seed
+        noise_rng = torch.Generator(device=device)
+        noise_rng.manual_seed(noise_seed)
+        return mix_rng, noise_rng
+
+    mix_rng, noise_rng = _make_dagger_generator(seed, dagger_round, device)
     expert_queries = 0
     expert_executions = 0
 
     def _action_fn(state: Tensor, action_space: gym.Space | None) -> tuple[Tensor, Tensor]:
         nonlocal expert_queries, expert_executions
-        if beta == 1.0:
-            use_expert = True
-        elif beta == 0.0:
-            use_expert = False
-        else:
-            use_expert = torch.rand((), generator=mix_rng).item() < beta
+        use_expert = (beta == 1.0 or
+                      (beta > 0.0 and torch.rand((), generator=mix_rng).item() < beta))
 
         expert_action = deterministic_action(expert, state)
         expert_queries += 1
@@ -214,8 +216,10 @@ def collect_dagger_round(env: Any, learner: BaseAgent, expert: BaseAgent,
         else:
             executed_action = deterministic_action(learner, state)
 
-        if action_noise > 0.0 and action_space is not None:
-            executed_action = add_action_noise(executed_action,action_space, sigma = action_noise, generator = mix_rng)
+        if action_noise > 0.0:
+            if action_space is None:
+                raise ValueError("action_space is required  when action_noise > 0.0")
+            executed_action = add_action_noise(executed_action,action_space, sigma = action_noise, generator = noise_rng)
         return (executed_action, expert_action)
 
     stats = _collect(env, store, agents = (learner, expert),
@@ -224,7 +228,8 @@ def collect_dagger_round(env: Any, learner: BaseAgent, expert: BaseAgent,
                      episodes = episodes, max_steps = max_steps,
                      metadata_for=lambda ep: {"source": "dagger", "dagger_round": dagger_round,
                                               "seed": None if seed is None else seed + ep,
-                                              "executed_by": "learner"})
+                                              "beta": beta, "action_noise": action_noise,
+                                              "behavoir_policy": "beta_mixture"})
     return DaggerRoundStats(episodes = stats.episodes,
                             steps = stats.steps,
                             expert_queries = expert_queries,

@@ -60,7 +60,6 @@ class BaseTrain:
                  eval_seeds: list[int] | None = None,
                  optimizer: optim.Optimizer | None = None,
                  lr_schedule: Schedule | None = None,
-                 schedules: Mapping[str, Schedule] | None = None,
                  render_mode: str | None = None,
                  require_buffer_size: int = 10):
         """Initialize the training loop.
@@ -112,12 +111,6 @@ class BaseTrain:
 
         self._base_lr = tuple(float(group["lr"]) for group in self.optimizer.param_groups)
         self.lr_schedule = make_schedule("linear") if lr_schedule is None else lr_schedule
-        self.schedules = dict(schedules or {})
-        for name, schedule in self.schedules.items():
-            if not name:
-                raise ValueError("Scheule  names cannot be empty")
-            if not callable(schedule):
-                raise TypeError(f"Schedule '{name}' must be a function")
 
         self.seeds = derive_env_seeds(22, self.num_envs) if seeds is None else seeds
         self.eval_seeds = derive_env_seeds(42, self.num_envs) if eval_seeds is None else eval_seeds
@@ -220,20 +213,12 @@ class BaseTrain:
         # On évalue tous les 'evals' steps, et obligatoirement au tout dernier step
         return step % self.evals == 0 or step == self.config.num_update - 1
 
-    def _apply_schedules(self, update_idx:int) -> dict[str, float]:
-        progress = update_idx / self.config.num_update
+    def _apply_schedules(self, progress: float):
         lr_mult = float(self.lr_schedule(progress))
         if not math.isfinite(lr_mult) or lr_mult < 0.0:
             raise ValueError(f"Invalid learning-rate multiplier: {lr_mult}")
         for group, base_lr in zip(self.optimizer.param_groups, self._base_lr, strict = True):
             group['lr'] = base_lr * lr_mult
-        values = {}
-        for name, schedule in self.schedules.items():
-            value = float(schedule(progress))
-            if not math.isfinite(value):
-                raise ValueError(f"Schedule '{name}' returned a non-finite value: {value}")
-            values[name] = value
-        return values
 
     def train(
         self,
@@ -295,14 +280,15 @@ class BaseTrain:
                 self.algo_config._debug_mode = True #type: ignore
                 weights_before = {k: v.clone() for k, v in self.agent.state_dict().items()}
 
-            schedule_values = self._apply_schedules(step)
+            progress = step / self.config.num_update
+            self._apply_schedules(progress)
             with profiler.track("update") if is_profile else contextlib.nullcontext():
                 losses = self.update_weights(
                                 agent = self.agent,
                                 buffer = self.buffer,
-                                scheduler = schedule_values,
                                 optimizer = self.optimizer,
-                                algo_config = self.algo_config)
+                                algo_config = self.algo_config,
+                                progress = progress)
 
             if self.debug:
                 weights_after = self.agent.state_dict()

@@ -5,6 +5,7 @@ and PPO update into a ready-to-train BaseTrain instance.
 """
 
 from typing import Callable
+from collection.abc import Mapping
 from torch import optim
 from zerorl.helpers.factory import get_env, get_actor_critic_buffer, ActorCriticAgent
 from zerorl.helpers.train import BaseTrain
@@ -12,9 +13,10 @@ from zerorl.algorithms.ppo import ppo_func, gae_compute
 from zerorl.config import TrainConfig, AlgoConfig
 from zerorl.helpers.agent import BaseAgent
 from zerorl.helpers.env import BaseEnv
+from zerorl.schedule import Schedule
 from zerorl.functions import get_obs_act, set_seed
 
-def easy_train_ppo(env_spec: str | Callable | BaseEnv, 
+def easy_train_ppo(env_spec: str | Callable | BaseEnv,
                     config: TrainConfig,
                     algo_config: AlgoConfig,
                     *,
@@ -23,7 +25,7 @@ def easy_train_ppo(env_spec: str | Callable | BaseEnv,
                     evals: int = 0,
                     seed: int = 22,
                     optimizer: optim.Optimizer | None = None,
-                    schedule_func: Callable[[int], float] | None = None,
+                    lr_schedule: Schedule | None = None,
                     render_mode: str | None = None):
     """Create and return a BaseTrain instance with PPO wiring.
 
@@ -53,11 +55,11 @@ def easy_train_ppo(env_spec: str | Callable | BaseEnv,
 
     buffer = get_actor_critic_buffer(obs_dim, act_dim, config.rollout_steps, config.num_envs, config.device) #type: ignore
 
-    def easy_update_weights(agent, buffer, scheduler, optimizer, algo_config):
+    def easy_update_weights(agent, buffer, optimizer, algo_config, progress):
         """Compute GAE advantages then run PPO update."""
         data = buffer.get_all()
         gae_compute(data["reward"], data["value"], data["final_value"], data["terminated"], data["truncated"], buffer, algo_config)
-        return ppo_func(agent, optimizer, buffer, algo_config, scheduler)
+        return ppo_func(agent, optimizer, buffer, algo_config)
 
     train = BaseTrain(
             agent = agent,
@@ -69,6 +71,6 @@ def easy_train_ppo(env_spec: str | Callable | BaseEnv,
             evals = evals,
             seeds = seeds,
             optimizer = optimizer,
-            schedule_func = schedule_func,
+            lr_schedule = lr_schedule,
             render_mode = render_mode)
     return train

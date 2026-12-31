@@ -43,9 +43,8 @@ def save_train_checkpoint(path: str, *, agent: BaseAgent, optimizer: Optimizer,
     bundle = {"format_version": FORMAT_VERSION,
               "model_class": type(agent).__name__,
               "agent_state_dict": agent.state_dict(),
-              "normalizer_state_dict": normalizer.state_dict() if normalizer else None,
+              "normalizer_state_dict": normalizer.state_dict() if normalizer is not None else None,
               "optimizer_state_dict": optimizer.state_dict(),
-              "scheduler_state_dict": scheduler.state_dict(),
               "step": step,
               "rollout_state": rollout_state,
               "rng": capture_rng(),
@@ -59,8 +58,7 @@ def save_train_checkpoint(path: str, *, agent: BaseAgent, optimizer: Optimizer,
 
 
 def load_train_checkpoint(path: str, *, agent: BaseAgent, optimizer: Optimizer,
-                          scheduler: LambdaLR, normalizer: NormMeanStd | None = None,
-                          map_location="cpu"):
+                          normalizer: NormMeanStd | None = None, map_location="cpu") -> dict:
     def restore_rng(state: dict):
         torch.set_rng_state(state["torch"].cpu())
         random.setstate(state["python"])
@@ -81,8 +79,6 @@ def load_train_checkpoint(path: str, *, agent: BaseAgent, optimizer: Optimizer,
     if normalizer is not None and bundle.get("normalizer_state_dict") is not None:
         normalizer.load_state_dict(bundle["normalizer_state_dict"])
     optimizer.load_state_dict(bundle["optimizer_state_dict"])
-    if scheduler is not None and bundle.get("scheduler_state_dict") is not None:
-        scheduler.load_state_dict(bundle["scheduler_state_dict"])
     if bundle.get("rng"):
         restore_rng(bundle["rng"])
     return bundle
